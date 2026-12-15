@@ -47,13 +47,28 @@ It runs only on a ZX Spectrum Next (NextReg 0x00 = 0x0A). It refuses clones, oth
 ### Usage
 
 ```
-.bootcore -s N [PATH]
+.bootcore [-s N] [PATH]
 .bootcore -h
 ```
 
-`-s N` is the slot to write. PATH is a core file, or a directory that holds `core.bit`. Without PATH, the command uses `core.bit` in the current directory. Put a path with a drive letter in double quotes, for example `.bootcore -s 14 "c:/machines/mycore"`.
+`-s N` is the slot to write. Without `-s`, the command uses `default_slot` from the settings file (see below). There is no built-in default slot: with no `-s` and no `default_slot`, the command stops with "No slot given". PATH is a core file, or a directory that holds `core.bit`. Without PATH, the command uses `core.bit` in the current directory. Put a path with a drive letter in double quotes, for example `.bootcore -s 14 "c:/machines/mycore"`.
 
 `-h`, or no arguments, prints the usage.
+
+### Settings file
+
+`C:/sys/bootcore.cfg` is an optional settings file in INI style, with one `key=value` per line. The command reads it each time it runs. A missing file is not an error.
+
+| Key | Meaning |
+|---|---|
+| `default_slot` | The slot to write when the command line has no `-s`. It must be a slot you can write (see the table below), or the command stops with "default_slot out of range". |
+
+Keys and values are case-sensitive, and spaces around the `=` are allowed. Blank lines, lines that start with `;` or `#`, `[section]` lines and unknown keys are ignored. For example:
+
+```
+; .bootcore settings
+default_slot=14
+```
 
 ### Slots
 

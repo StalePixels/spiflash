@@ -17,7 +17,10 @@
 ; firmware does (cores.c), and only after the whole write reads back equal
 ; to the file.
 ;
-; Usage: .bootcore -s N [PATH]
+; Settings come from C:/sys/bootcore.cfg, an INI file of key=value lines.
+; default_slot=N is the slot to use when the command line has no -s.
+;
+; Usage: .bootcore [-s N] [PATH]
 ;        .bootcore -h
 
         DEVICE  NOSLOT64K
@@ -62,10 +65,14 @@ SCR_CT          equ     $5c8c
 ; One chunk is read from the file, then written to the flash page by page.
 CHUNK_SIZE      equ     2048
 
+; Lines in the settings file longer than this are ignored.
+LINE_MAX        equ     254
+
 ; Fixed buffers at the top of the 8K dot command area. Not part of the file.
 fname           equ     $3600           ; 256 bytes, path of the core file
 argbuf          equ     $3700           ; 256 bytes, one argument
 pagebuf         equ     argbuf          ; 256 bytes, flash page read back
+linebuf         equ     argbuf          ; 256 bytes, settings file line
 buffer          equ     $3800           ; CHUNK_SIZE bytes, file data
 
         org     $2000
@@ -82,6 +89,9 @@ start:
         ld      a,h
         or      l
         jp      z,show_usage
+        push    hl
+        call    read_cfg
+        pop     hl
 
 .next_arg:
         ld      de,argbuf
@@ -124,9 +134,6 @@ start:
         jp      show_usage
 
 .args_done:
-        ld      a,(have_slot)
-        or      a
-        jp      z,show_usage
 
 ; ---------------------------------------------------------------------------
 ; Check the machine and the board.
@@ -164,6 +171,23 @@ start:
 ; Check the slot and work out where it is.
 ; ---------------------------------------------------------------------------
 
+        ld      a,(have_slot)
+        or      a
+        jr      nz,.slot_given
+        ld      a,(cfg_default_state)   ; no -s: default_slot, if it is set
+        or      a
+        jr      nz,.has_default
+        ld      hl,msg_no_slot_hint
+        call    print_msg
+        ld      hl,msg_no_slot
+        jp      err_custom
+.has_default:
+        cp      CFG_BAD
+        ld      hl,msg_bad_default
+        jp      z,err_custom
+        ld      a,(cfg_default)
+        ld      (slot),a
+.slot_given:
         ld      a,(slot)
         call    check_slot
         call    slot_geometry
@@ -461,6 +485,10 @@ slot_range_error:
         ld      a,13
         rst     $10
         ld      hl,msg_bad_slot
+        ld      a,(have_slot)
+        or      a
+        jp      nz,err_custom
+        ld      hl,msg_default_range
         jp      err_custom
 
 ; Work out first_page, slot_pages and end_page for the slot. Slot 0 is one
@@ -720,6 +748,203 @@ check_size:
         jp      err_custom
 
 ; ***************************************************************************
+; * Settings file                                                           *
+; ***************************************************************************
+
+; Read C:/sys/bootcore.cfg, if it is there. Each line is key=value, with
+; spaces allowed around the =. Blank lines, lines that start with ; or #,
+; [section] lines, unknown keys and over-long lines are ignored. Keys and
+; values are case-sensitive.
+read_cfg:
+        ld      a,'*'
+        ld      hl,cfg_path
+        ld      b,MODE_READ
+        ESX     F_OPEN
+        ret     c                       ; no file: no settings
+        ld      (handle),a
+        xor     a
+        ld      (line_len),a
+.chunk:
+        ld      a,(handle)
+        ld      hl,buffer
+        ld      bc,CHUNK_SIZE
+        ESX     F_READ
+        jr      c,.end                  ; a read error ends the file
+        ld      a,b
+        or      c
+        jr      z,.end
+        ld      hl,buffer
+.byte:
+        ld      a,(hl)
+        inc     hl
+        push    bc
+        push    hl
+        call    cfg_char
+        pop     hl
+        pop     bc
+        dec     bc
+        ld      a,b
+        or      c
+        jr      nz,.byte
+        jr      .chunk
+.end:
+        ld      a,10                    ; ends a last line with no newline
+        call    cfg_char
+        ld      a,(handle)
+        ld      hl,handle
+        ld      (hl),$ff
+        ESX     F_CLOSE
+        ret
+
+; Add the character in A to linebuf. A CR or LF ends the line.
+cfg_char:
+        cp      13
+        jr      z,.eol
+        cp      10
+        jr      z,.eol
+        ld      c,a
+        ld      a,(line_len)
+        cp      LINE_MAX
+        jr      nc,.over
+        ld      e,a
+        ld      d,0
+        ld      hl,linebuf
+        add     hl,de
+        ld      (hl),c
+        inc     a
+        ld      (line_len),a
+        ret
+.over:
+        ld      a,LINE_MAX + 1          ; too long: ignore the line
+        ld      (line_len),a
+        ret
+.eol:
+        ld      a,(line_len)
+        ld      e,a
+        xor     a
+        ld      (line_len),a
+        ld      a,e
+        cp      LINE_MAX + 1
+        ret     z
+        ld      d,0
+        ld      hl,linebuf
+        add     hl,de
+        ld      (hl),0
+        ; fall through to cfg_line
+
+; Act on the line in linebuf.
+cfg_line:
+        ld      hl,linebuf
+        call    skip_space
+        ld      a,(hl)
+        or      a
+        ret     z
+        cp      ';'
+        ret     z
+        cp      '#'
+        ret     z
+        cp      '['
+        ret     z
+        push    hl                      ; the key
+.find:
+        ld      a,(hl)
+        or      a
+        jr      z,.no_value
+        cp      '='
+        jr      z,.value
+        inc     hl
+        jr      .find
+.no_value:
+        pop     hl
+        ret
+.value:
+        ld      (hl),0                  ; end the key
+        inc     hl
+        call    skip_space
+        call    trim_end
+        ex      de,hl                   ; DE = the value
+        pop     hl                      ; HL = the key
+        push    de
+        call    trim_end
+        pop     de
+
+        push    de
+        ld      de,key_default
+        call    str_eq
+        pop     de
+        ret     nz
+        ex      de,hl                   ; default_slot=N
+        call    parse_dec
+        ld      b,CFG_BAD
+        jr      nc,.set
+        ld      (cfg_default),a
+        ld      b,CFG_SET
+.set:
+        ld      a,b
+        ld      (cfg_default_state),a
+        ret
+
+; Move HL past spaces and tabs.
+skip_space:
+        ld      a,(hl)
+        cp      ' '
+        jr      z,.next
+        cp      9
+        ret     nz
+.next:
+        inc     hl
+        jr      skip_space
+
+; Cut the spaces and tabs off the end of the null-terminated text at HL.
+; HL is kept.
+trim_end:
+        push    hl
+        ld      d,h
+        ld      e,l
+.find:
+        ld      a,(hl)
+        or      a
+        jr      z,.back
+        inc     hl
+        jr      .find
+.back:
+        push    hl
+        or      a
+        sbc     hl,de
+        pop     hl
+        jr      z,.done
+        dec     hl
+        ld      a,(hl)
+        cp      ' '
+        jr      z,.cut
+        cp      9
+        jr      nz,.done
+.cut:
+        ld      (hl),0
+        jr      .back
+.done:
+        pop     hl
+        ret
+
+; Z if the null-terminated texts at HL and DE are equal. HL and DE are kept.
+str_eq:
+        push    hl
+        push    de
+.next:
+        ld      a,(de)
+        cp      (hl)
+        jr      nz,.done
+        or      a
+        jr      z,.done
+        inc     hl
+        inc     de
+        jr      .next
+.done:
+        pop     de
+        pop     hl
+        ret
+
+; ***************************************************************************
 ; * Flash access                                                            *
 ; ***************************************************************************
 
@@ -973,6 +1198,9 @@ part_ks3:       db      "7a35t", 0
 core_bit:       db      "core.bit", 0
 core_bit_end:
 
+cfg_path:       db      "C:/sys/bootcore.cfg", 0
+key_default:    db      "default_slot", 0
+
 ; ***************************************************************************
 ; * Variables                                                               *
 ; ***************************************************************************
@@ -984,7 +1212,15 @@ pages_per_slot: dw      0
 part_name:      dw      0
 
 slot:           db      0
-have_slot:      db      0
+have_slot:      db      0               ; 1: -s was given
+
+; cfg_default_state values.
+CFG_NONE        equ     0
+CFG_SET         equ     1
+CFG_BAD         equ     2
+cfg_default_state: db   CFG_NONE
+cfg_default:    db      0
+line_len:       db      0
 incomplete:     db      0               ; 1 once the erase has started
 addr4b:         db      0               ; 1: 4 address bytes
 first_page:     ds      3               ; first page of the slot
@@ -1010,12 +1246,15 @@ msg_usage:
         db      "BOOTCORE: write a core to a", 13
         db      "flash slot and start it", 13
         db      13
-        db      ".bootcore -s N [PATH]", 13
+        db      ".bootcore [-s N] [PATH]", 13
         db      "  -s N  write to slot N (8 up)", 13
         db      "  PATH  a core.bit file, or a", 13
         db      "        directory with core.bit", 13
         db      "        (default: current dir)", 13
-        db      "  -h    show this help", 13, 0
+        db      "  -h    show this help", 13
+        db      13
+        db      "Without -s, default_slot=N in", 13
+        db      "C:/sys/bootcore.cfg is used.", 13, 0
 
 msg_id:         db      "Flash ID "
 msg_id_hex:     db      "xx xx xx", 13, 0
@@ -1029,9 +1268,15 @@ msg_bad_at:     db      " differs at offset "
 msg_bad_hex:    db      "xxxxxx", 13, 0
 msg_range:      db      "Slots are 8 to ", 0
 msg_core_for:   db      "Core is for ", 0
+msg_no_slot_hint:
+        db      "Use -s N, or set default_slot=N", 13
+        db      "in C:/sys/bootcore.cfg", 13, 0
 msg_board_needs: db     "Board needs ", 0
 
 msg_bad_slot:   db      "Slot out of rang", 'e' | $80
+msg_default_range: db   "default_slot out of rang", 'e' | $80
+msg_no_slot:    db      "No slot give", 'n' | $80
+msg_bad_default: db     "Bad default_slot valu", 'e' | $80
 msg_long_path:  db      "Path too lon", 'g' | $80
 msg_bad_header: db      "Not a .bit cor", 'e' | $80
 msg_wrong_part: db      "Core for another boar", 'd' | $80
