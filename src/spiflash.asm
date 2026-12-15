@@ -2,15 +2,15 @@
 ; * SPIFLASH: back up the FPGA configuration flash of a ZX Spectrum Next    *
 ; ***************************************************************************
 ;
-; This tool only ever sends READ commands to the flash: 0x03 (READ, 24-bit
-; address) on board Issue 2 and 3, 0x13 (READ4B, 32-bit address) on board
-; Issue 4 and 5. No write-enable, erase or program command appears anywhere
-; in this code. The only flash command bytes sent are read_cmd from the board
-; table below.
+; This tool only ever sends READ commands to the flash: 0x9F (JEDEC Read ID),
+; 0x03 (READ, 24-bit address) and 0x13 (READ4B, 32-bit address). No
+; write-enable, erase or program command appears anywhere in this code. The
+; only flash command bytes sent are FLASH_READ_ID, FLASH_READ and
+; FLASH_READ4B, through cmdbuf.
 ;
 ; Flash access uses an interface the core marks "internal use only"
 ; (ports.txt, port 0xE7 bit 7). It needs config mode (NextReg 0x03 bits 2:0 =
-; 111), which the dot command enters and leaves around each chunk, with
+; 111), which the dot command enters and leaves around each SPI command, with
 ; interrupts off. esxDOS is only ever called with config mode off.
 ;
 ; Usage: .SPIFLASH -b FILE
@@ -36,11 +36,23 @@ NR_SELECT       equ     $243b
 PORT_SPI_CS     equ     $e7
 PORT_SPI_DATA   equ     $eb
 
+; NextReg 0x00: the Next core reports $x A, where the high nibble names the
+; hardware (nextreg.txt). $0A is a ZX Spectrum Next.
 MACHINE_ID_NEXT equ     $0a
 CONFIG_MODE_ON  equ     $07             ; bits 2:0 = 111, bit 7 = 0, bit 3 = 0
 CS_FLASH        equ     $7f
 CS_NONE         equ     $ff
 SPEED_28MHZ     equ     3
+
+; The only flash commands this tool sends.
+FLASH_READ_ID   equ     $9f             ; JEDEC ID: maker, type, capacity
+FLASH_READ      equ     $03             ; 3 address bytes
+FLASH_READ4B    equ     $13             ; 4 address bytes
+
+; JEDEC capacity byte n means 2^n bytes.
+CAP_MIN         equ     $10             ; 64 KB
+CAP_MAX_3B      equ     $18             ; 16 MB, the largest with READ
+CAP_32MB        equ     $19             ; 32 MB, read with READ4B
 
 ; BASIC system variable that holds a RST $08 + error code pair.
 RAMRST          equ     $5b5d
@@ -97,30 +109,16 @@ start:
         jp      c,show_usage
 
 ; ---------------------------------------------------------------------------
-; Check the machine and choose the flash read for this board.
+; Check the machine.
 ; ---------------------------------------------------------------------------
 
         ld      a,NR_MACHINE_ID
         call    read_nextreg
+        ld      (machine_id),a
+        and     $0f
         cp      MACHINE_ID_NEXT
         ld      hl,msg_not_next
         jp      nz,err_custom
-
-        ld      a,NR_BOARD_ID
-        call    read_nextreg
-        and     $0f
-        ld      hl,board_ks1
-        cp      2
-        jr      c,.board_ok             ; 0 = Issue 2, 1 = Issue 3
-        ld      hl,board_ks2
-        cp      4
-        jr      c,.board_ok             ; 2 = Issue 4, 3 = Issue 5
-        ld      hl,msg_bad_board
-        jp      err_custom
-.board_ok:
-        ld      de,board
-        ld      bc,BOARD_ENTRY
-        ldir
 
         ld      a,NR_MACHINE_TYPE
         call    read_nextreg
@@ -134,6 +132,100 @@ start:
         nextreg NR_CPU_SPEED,SPEED_28MHZ
         ld      hl,errh_handler
         ESX     M_ERRH
+
+; ---------------------------------------------------------------------------
+; Find the flash size: JEDEC ID first, board ID only on a Next with no answer.
+; ---------------------------------------------------------------------------
+
+        ld      hl,cmdbuf
+        ld      (hl),FLASH_READ_ID
+        ld      hl,idbuf
+        ld      (xfer_dest),hl
+        ld      b,1                     ; command, no address
+        ld      d,3                     ; maker, type, capacity
+        ld      e,1
+        call    spi_xfer
+
+        ld      hl,idbuf                ; 00 00 00 or FF FF FF: no answer
+        ld      a,(hl)
+        inc     hl
+        cp      (hl)
+        jr      nz,.answered
+        inc     hl
+        cp      (hl)
+        jr      nz,.answered
+        or      a
+        jr      z,.no_answer
+        inc     a
+        jr      z,.no_answer
+.answered:
+        ld      de,msg_id_hex
+        call    id_to_hex
+        ld      a,(idbuf + 2)
+        cp      CAP_MIN
+        jr      c,.unknown
+        cp      CAP_32MB + 1
+        jr      nc,.unknown
+        ld      (capacity),a
+        ld      hl,msg_id
+        call    print_msg
+        jr      .sized
+.unknown:
+        ld      de,msg_unknown_hex
+        call    id_to_hex
+        ld      hl,msg_unknown_hex + 7
+        set     7,(hl)
+        ld      hl,msg_unknown
+        jp      err_custom
+
+.no_answer:
+        ld      a,(machine_id)
+        cp      MACHINE_ID_NEXT
+        ld      hl,msg_no_flash
+        jp      nz,err_custom
+        ld      a,NR_BOARD_ID           ; nextreg.txt, NextReg 0x0F
+        call    read_nextreg
+        and     $0f
+        ld      b,CAP_MAX_3B            ; 0, 1 = Issue 2, 3: W25Q128JV, 16 MB
+        cp      2
+        jr      c,.board_ok
+        ld      b,CAP_32MB              ; 2, 3 = Issue 4, 5: MX25L25645G, 32 MB
+        cp      4
+        jr      c,.board_ok
+        ld      hl,msg_bad_board
+        jp      err_custom
+.board_ok:
+        add     a,'0'
+        ld      (msg_board_digit),a
+        ld      a,b
+        ld      (capacity),a
+        ld      hl,msg_board
+        call    print_msg
+
+; The read command, and the end of the chip as flash address bits 31-16:
+; 2^n bytes end at 1 << (n - 16).
+.sized:
+        ld      a,(capacity)
+        cp      CAP_32MB
+        ld      a,FLASH_READ4B
+        ld      b,1
+        jr      z,.cmd_ok
+        ld      a,FLASH_READ
+        ld      b,0
+.cmd_ok:
+        ld      (read_cmd),a
+        ld      a,b
+        ld      (addr4b),a
+        ld      a,(capacity)
+        sub     16
+        ld      hl,1
+        jr      z,.end_ok
+        ld      b,a
+.shift:
+        add     hl,hl
+        djnz    .shift
+.end_ok:
+        ld      (end_page),hl
 
 ; ---------------------------------------------------------------------------
 ; Create the file and copy the flash into it, one chunk at a time.
@@ -179,9 +271,10 @@ start:
         ld      a,'.'
         rst     $10
 .no_mark:
-        ld      a,(page_top)
-        ld      hl,end_top
-        cp      (hl)
+        ld      hl,(page + 1)           ; flash address bits 31-16
+        ld      de,(end_page)
+        or      a
+        sbc     hl,de
         jr      nz,.chunk
 
         ld      a,(handle)
@@ -190,9 +283,17 @@ start:
         ESX     F_CLOSE
         jp      c,err_esx
 
-        ld      hl,(size_msg)
-        call    print_msg
-        ld      hl,msg_bytes
+        ld      a,13
+        rst     $10
+        ld      a,(capacity)            ; size in KB = 1 << (n - 10)
+        sub     10
+        ld      b,a
+        ld      hl,1
+.kb:
+        add     hl,hl
+        djnz    .kb
+        call    print_dec
+        ld      hl,msg_written
         call    print_msg
         and     a                       ; Fc=0, success
         jr      exit
@@ -258,15 +359,11 @@ errh_handler:
         dw      RAMRST
 
 ; ***************************************************************************
-; * Read one chunk of the flash into buffer                                 *
+; * Flash access                                                            *
 ; ***************************************************************************
-; Reads CHUNK_SIZE bytes from flash address (page_top:page) * 256. Config
-; mode is on only inside this routine, with interrupts off.
-;
-; The SPI master (spi_master.vhd) runs one byte in 16 CPU clocks and ignores
-; a port 0xEB access that comes before that. OTIR and INIR space their port
-; accesses 21 clocks apart; keep at least 16 clocks between the other ones.
 
+; Read one chunk: CHUNK_SIZE bytes from flash address (page_top:page) * 256
+; into buffer.
 read_chunk:
         ld      hl,cmdbuf               ; build the read command
         ld      a,(read_cmd)
@@ -287,7 +384,20 @@ read_chunk:
         ld      (hl),e                  ; A15-A8
         inc     hl
         ld      (hl),0                  ; A7-A0
+        ld      hl,buffer
+        ld      (xfer_dest),hl
+        ld      d,0                     ; 256 bytes
+        ld      e,CHUNK_PAGES
+        ; fall through to spi_xfer
 
+; Send the B bytes at cmdbuf to the flash, then read E blocks of D bytes
+; (D = 0: 256) to (xfer_dest). Config mode is on only inside this routine,
+; with interrupts off.
+;
+; The SPI master (spi_master.vhd) runs one byte in 16 CPU clocks and ignores
+; a port 0xEB access that comes before that. OTIR and INIR space their port
+; accesses 21 clocks apart; keep at least 16 clocks between the other ones.
+spi_xfer:
         ld      a,i                     ; P/V = IFF2
         jp      pe,.int_state
         ld      a,i                     ; again: an interrupt accepted during
@@ -302,15 +412,14 @@ read_chunk:
         ld      hl,cmdbuf
         ld      c,PORT_SPI_DATA
         otir                            ; send command and address
-        ld      hl,buffer
-        ld      e,CHUNK_PAGES
+        ld      hl,(xfer_dest)
         in      a,(c)                   ; clock the first byte in
-.page:
-        ld      b,0                     ; 256 bytes
+.block:
+        ld      b,d
         nop
         inir
         dec     e
-        jr      nz,.page
+        jr      nz,.block
 
         ld      a,CS_NONE
         out     (PORT_SPI_CS),a
@@ -344,6 +453,68 @@ print_msg:
         ret     nz
         inc     hl
         jr      print_msg
+
+; Print HL in decimal, with no leading zeros.
+print_dec:
+        ld      e,0                     ; 1 once a digit has been printed
+        ld      bc,-10000
+        call    .digit
+        ld      bc,-1000
+        call    .digit
+        ld      bc,-100
+        call    .digit
+        ld      bc,-10
+        call    .digit
+        ld      e,1
+        ld      bc,-1
+.digit:
+        ld      a,'0' - 1
+.count:
+        inc     a
+        add     hl,bc
+        jr      c,.count
+        sbc     hl,bc                   ; undo the last step (Fc=0 here)
+        cp      '0'
+        jr      nz,.print
+        inc     e
+        dec     e
+        ret     z                       ; leading zero
+.print:
+        ld      e,1
+        push    de
+        push    hl
+        rst     $10
+        pop     hl
+        pop     de
+        ret
+
+; Write the 3 bytes at idbuf to DE as "xx xx xx".
+id_to_hex:
+        ld      hl,idbuf
+        ld      b,3
+.byte:
+        ld      a,(hl)
+        rrca
+        rrca
+        rrca
+        rrca
+        call    .nibble
+        ld      a,(hl)
+        call    .nibble
+        inc     hl
+        inc     de                      ; skip the space
+        djnz    .byte
+        ret
+.nibble:
+        and     $0f
+        add     a,'0'
+        cp      '9' + 1
+        jr      c,.store
+        add     a,'A' - '9' - 1
+.store:
+        ld      (de),a
+        inc     de
+        ret
 
 ; Copy the next argument from the tail at HL to DE, null-terminated. An
 ; argument is a run of non-space characters, or text in double quotes.
@@ -409,8 +580,7 @@ is_end:
         ret
 
 ; For the argument in fname: if it is "-x", return A = x in lower case;
-; otherwise return A = 0.
-; HL is kept.
+; otherwise return A = 0. HL is kept.
 check_option:
         ld      a,(fname)
         cp      '-'
@@ -426,37 +596,23 @@ check_option:
         ret
 
 ; ***************************************************************************
-; * Board table                                                             *
-; ***************************************************************************
-; nextreg.txt, NextReg 0x0F. Matches flashCmd() in the firmware's flash.c.
-
-; Each entry: read command, 1 for 32-bit addresses, page_top value at the
-; end of the chip, size message.
-board_ks1:      db      $03, 0, $01     ; W25Q128JV, 16 MB, READ
-                dw      msg_16mb
-board_ks2:      db      $13, 1, $02     ; MX25L25645G, 32 MB, READ4B
-                dw      msg_32mb
-BOARD_ENTRY     equ     board_ks2 - board_ks1
-
-; The entry in use.
-board:
-read_cmd:       db      0
-addr4b:         db      0
-end_top:        db      0
-size_msg:       dw      0
-board_end:
-
-; ***************************************************************************
 ; * Variables                                                               *
 ; ***************************************************************************
 
 saved_sp:       dw      0
 saved_speed:    db      0
+machine_id:     db      0
 machine_type:   db      0
 handle:         db      $ff
+capacity:       db      0               ; JEDEC capacity byte: 2^n bytes
+read_cmd:       db      0
+addr4b:         db      0               ; 1: 4 address bytes
+end_page:       dw      0               ; flash address bits 31-16 at the end
 page:           dw      0               ; flash address bits 23-8
 page_top:       db      0               ; flash address bits 31-24
-cmdbuf:         ds      5               ; read command and address bytes
+xfer_dest:      dw      0
+idbuf:          ds      3
+cmdbuf:         ds      5               ; command and address bytes
 
 ; ***************************************************************************
 ; * Messages                                                                *
@@ -470,16 +626,21 @@ msg_usage:
         db      "           to a new FILE", 13
         db      "  -h       show this help", 13, 0
 
-msg_16mb:       db      13, "16777216", 0
-msg_32mb:       db      13, "33554432", 0
-msg_bytes:      db      " bytes written", 13, 0
+msg_id:         db      "Flash ID "
+msg_id_hex:     db      "xx xx xx", 13, 0
+msg_board:      db      "No flash ID, board ID "
+msg_board_digit: db     "0 used", 13, 0
+msg_written:    db      " KB written", 13, 0
 
 msg_not_next:   db      "Not a ZX Spectrum Nex", 't' | $80
 msg_bad_board:  db      "Unknown board I", 'D' | $80
 msg_bad_type:   db      "Unknown machine typ", 'e' | $80
+msg_no_flash:   db      "No flash foun", 'd' | $80
 msg_short:      db      "Write incomplet", 'e' | $80
+msg_unknown:    db      "Unknown flash "
+msg_unknown_hex: db     "xx xx xx"      ; bit 7 set on the last at run time
 
 code_end:
         ASSERT  code_end <= fname, Code overlaps the filename buffer
         ASSERT  buffer + CHUNK_SIZE <= $4000, Buffer overflows the dot command area
-        ASSERT  BOARD_ENTRY == board_end - board, Board entry size mismatch
+        ASSERT  page_top == page + 2, page_top must follow page
