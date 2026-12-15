@@ -109,7 +109,7 @@ start:
 ; or anywhere else. Without the settings they need, each one takes the
 ; same path as an unknown switch.
 ;   -d   slots 2-7, needs stupid=yes-i-am
-;   -dx  slots 0-7, needs stupid=yes-i-am and extra_stupid=yes-i-am
+;   -dx  slots 0 and 1, needs stupid=yes-i-am and extra_stupid=yes-i-am
 .danger:
         ld      a,(cfg_stupid)
         or      a
@@ -317,7 +317,7 @@ cleanup         equ     cleanup_write
 ; need -d or -dx (undocumented on purpose), and a slot given with -s:
 ; default_slot is always held to 8 and up.
 ;   -d   slots 2-7
-;   -dx  slots 0-7
+;   -dx  slots 0 and 1
 check_slot:
         ld      b,a
         ld      a,(last_slot)
@@ -335,8 +335,8 @@ check_slot:
         cp      2
         ld      a,c
         jr      c,.system
-        or      a                       ; 2-7: -d or -dx
-        ret     nz
+        cp      DANGER                  ; 2-7: -d only
+        ret     z
         jr      slot_range_error
 .system:
         cp      DANGER_EXTRA            ; 0, 1: -dx
