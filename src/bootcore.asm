@@ -135,10 +135,8 @@ start:
         jr      z,.unknown
         ld      b,DANGER_EXTRA
 .set_danger:
-        ld      a,(danger)              ; the higher of -d and -dx
-        cp      b
-        jp      nc,.next_arg
-        ld      a,b
+        ld      a,(danger)              ; one bit for each switch given
+        or      b
         ld      (danger),a
         jp      .next_arg
 
@@ -318,30 +316,38 @@ cleanup         equ     cleanup_write
 ; default_slot is always held to 8 and up.
 ;   -d   slots 2-7
 ;   -dx  slots 0 and 1
+; A switch given for any other slot is an unknown switch: it takes the same
+; path as a switch that does not exist. So does giving both.
 check_slot:
         ld      b,a
         ld      a,(last_slot)
         cp      b
         jr      c,slot_range_error
-        ld      a,b
+        ld      a,(danger)
+        or      a
+        jr      nz,.switch
+        ld      a,b                     ; no switch: 8 and up only
         cp      RESERVED_SLOTS
         ret     nc
-        ld      a,(have_slot)
-        or      a
-        jr      z,slot_range_error
-        ld      a,(danger)
+        jr      slot_range_error
+.switch:
         ld      c,a
+        ld      a,(have_slot)           ; default_slot never takes a switch
+        or      a
+        jp      z,show_usage
         ld      a,b
+        cp      RESERVED_SLOTS          ; 8 and up never take a switch
+        jp      nc,show_usage
         cp      2
         ld      a,c
         jr      c,.system
         cp      DANGER                  ; 2-7: -d only
         ret     z
-        jr      slot_range_error
+        jp      show_usage
 .system:
-        cp      DANGER_EXTRA            ; 0, 1: -dx
+        cp      DANGER_EXTRA            ; 0, 1: -dx only
         ret     z
-        ; fall through
+        jp      show_usage
 
 slot_range_error:
         ld      hl,msg_range
