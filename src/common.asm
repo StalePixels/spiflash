@@ -11,7 +11,16 @@
 ;   msg_usage   its usage text
 ;   cleanup     what to undo on every exit, also from errh_handler
 ;   argbuf      a 256-byte buffer for one command line argument
-; and includes defs.asm before any code.
+; and includes defs.asm before any code. A tool that writes the flash with
+; write_flash also defines:
+;   buffer        CHUNK_SIZE bytes of file data, on a 256-byte boundary
+;   CHUNK_SIZE    bytes read from the file at a time, a multiple of 256
+;   pagebuf       256 bytes, one flash page read back
+;   msg_guard     the error when guard_cmd refuses an address
+;   print_target  prints what is written ("Slot N"), for the messages
+;   msg_bad_at    printed after print_target when the verify fails; it
+;                 ends with msg_bad_hex, BAD_HEX_BYTES * 2 hex digits that
+;                 report_mismatch fills in with the address
 
 ; ***************************************************************************
 ; * Start-up                                                                *
@@ -196,6 +205,513 @@ spi_xfer:
         ei
         ret
 
+; The address guard. C = command with a 3-byte address, B = the same
+; command with a 4-byte address. Puts the command and the flash address of
+; page first_page + cur_page in cmdbuf, and returns B = bytes to send.
+; Stops with an error if the address is outside [first_page, end_page), or
+; if an erase does not start on a 32K block. Both tools set a range that
+; starts on a block and holds whole blocks, so an erase that starts inside
+; it ends inside it.
+guard_cmd:
+        ld      hl,(first_page)
+        ld      de,(cur_page)
+        add     hl,de
+        ld      a,(first_page + 2)
+        ld      d,a
+        ld      a,(cur_page + 2)
+        adc     a,d
+        ld      (abs_page),hl
+        ld      (abs_page + 2),a
+
+        push    bc
+        ld      b,a                     ; below end_page
+        ld      de,(end_page)
+        or      a
+        sbc     hl,de
+        ld      a,b
+        ld      hl,end_page + 2
+        sbc     a,(hl)
+        jr      nc,.refuse
+        ld      hl,(abs_page)           ; not below first_page
+        ld      de,(first_page)
+        or      a
+        sbc     hl,de
+        ld      a,(abs_page + 2)
+        ld      hl,first_page + 2
+        sbc     a,(hl)
+        jr      c,.refuse
+        pop     bc
+
+        ld      a,c
+        cp      FLASH_ERASE32
+        jr      nz,.aligned
+        ld      a,(abs_page)
+        and     PAGES_PER_BLOCK - 1
+        jr      nz,.refuse
+.aligned:
+        ld      hl,cmdbuf
+        ld      a,(addr4b)
+        or      a
+        jr      z,.three
+        ld      (hl),b
+        inc     hl
+        ld      a,(abs_page + 2)        ; A31-A24
+        ld      (hl),a
+        inc     hl
+        ld      b,5
+        jr      .rest
+.three:
+        ld      a,(abs_page + 2)        ; must be 0 with a 3-byte address
+        or      a
+        jr      nz,.refuse
+        ld      (hl),c
+        inc     hl
+        ld      b,4
+.rest:
+        ld      a,(abs_page + 1)        ; A23-A16
+        ld      (hl),a
+        inc     hl
+        ld      a,(abs_page)            ; A15-A8
+        ld      (hl),a
+        inc     hl
+        ld      (hl),0                  ; A7-A0
+        ret
+.refuse:
+        ld      hl,msg_guard
+        jp      err_custom
+
+; Send the one-byte flash command in A.
+flash_cmd:
+        ld      (cmdbuf),a
+        ld      b,1
+        ld      de,0
+        jp      spi_xfer
+
+; Poll the status register until the busy bit clears.
+wait_ready:
+        ld      a,POLL_LIMIT
+        ld      (poll_high),a
+        ld      hl,0
+.poll:
+        push    hl
+        ld      a,FLASH_STATUS
+        ld      (cmdbuf),a
+        ld      hl,status
+        ld      (xfer_dest),hl
+        ld      b,1
+        ld      de,$0101                ; read 1 block of 1 byte
+        call    spi_xfer
+        pop     hl
+        ld      a,(status)
+        rra
+        ret     nc
+        dec     hl
+        ld      a,h
+        or      l
+        jr      nz,.poll
+        ld      a,(poll_high)
+        dec     a
+        ld      (poll_high),a
+        jr      nz,.poll
+        ld      hl,msg_timeout
+        jp      err_custom
+
+; ***************************************************************************
+; * Flash write: erase, program, verify                                     *
+; ***************************************************************************
+
+; Write the open file to the flash from first_page, with the sequence the
+; NextZXOS firmware uses (flashw.c):
+;   each 32K block:  0x06 write enable, 0x52/0x5C block erase, poll 0x05
+;                    until bit 0 clears, 0x04 write disable
+;   each 256 bytes:  0x06, 0x02/0x12 page program, poll 0x05, 0x04
+; then read the range back and compare it with the file. The second command
+; of each pair takes a 4-byte address; it is used when addr4b is set.
+;
+; Needs handle, file_pages (not 0), first_page, end_page and addr4b. Every
+; erase, program and read address goes through guard_cmd. Returns only when
+; the flash holds the file; any error exits, and from the erase on, sets
+; incomplete first.
+write_flash:
+        ld      a,$ff                   ; no scroll? prompt from here on
+        ld      (SCR_CT),a
+
+; Erase the 32K blocks the file needs. From here on, an error leaves the
+; flash incomplete.
+        ld      a,1
+        ld      (incomplete),a
+
+        ld      hl,msg_erase
+        call    print_msg
+        call    blocks_end
+        ld      (erase_end),hl
+        ld      (erase_end + 2),a
+        call    first_page_rel
+.erase:
+        ld      a,FLASH_WREN
+        call    flash_cmd
+        ld      bc,(FLASH_ERASE32_4B << 8) | FLASH_ERASE32
+        call    guard_cmd
+        ld      de,0                    ; no data
+        call    spi_xfer
+        call    wait_ready
+        ld      a,FLASH_WRDI
+        call    flash_cmd
+        ld      hl,(cur_page)
+        ld      de,PAGES_PER_BLOCK
+        add     hl,de
+        ld      (cur_page),hl
+        jr      nc,.erase_nc
+        ld      hl,cur_page + 2
+        inc     (hl)
+.erase_nc:
+        call    progress
+        ld      de,erase_end
+        call    cur_page_is
+        jr      nz,.erase
+        ld      a,13
+        rst     $10
+
+; Program the file from first_page.
+        ld      hl,msg_write
+        call    print_msg
+        call    rewind
+        call    first_page_rel
+.wchunk:
+        call    read_file_chunk
+        jr      z,.wdone
+        ld      (page_ptr),hl
+.wpage:
+        ld      a,FLASH_WREN
+        call    flash_cmd
+        ld      bc,(FLASH_PROG4B << 8) | FLASH_PROG
+        call    guard_cmd
+        ld      hl,(page_ptr)
+        ld      (xfer_dest),hl
+        ld      de,$0100                ; send 1 page
+        call    spi_xfer
+        call    wait_ready
+        ld      a,FLASH_WRDI
+        call    flash_cmd
+        ld      hl,page_ptr + 1
+        inc     (hl)
+        call    next_page
+        ld      hl,count
+        dec     (hl)
+        jr      nz,.wpage
+        jr      .wchunk
+.wdone:
+        call    check_all_pages
+        ld      a,13
+        rst     $10
+
+; Read the range back and compare it with the file.
+        ld      hl,msg_verify
+        call    print_msg
+        call    rewind
+        call    first_page_rel
+.vchunk:
+        call    read_file_chunk
+        jr      z,.vdone
+        ld      (page_ptr),hl
+.vpage:
+        ld      bc,(FLASH_READ4B << 8) | FLASH_READ
+        call    guard_cmd
+        ld      hl,pagebuf
+        ld      (xfer_dest),hl
+        ld      de,$0001                ; read 1 block of 256 bytes
+        call    spi_xfer
+
+        ld      hl,(chunk_left)         ; bytes to compare in this page
+        ld      b,0                     ; 256
+        ld      a,h
+        or      a
+        jr      nz,.full
+        ld      b,l
+.full:
+        ld      hl,(page_ptr)
+        ld      de,pagebuf
+        ld      c,0                     ; offset in the page
+.compare:
+        ld      a,(de)
+        cp      (hl)
+        jr      nz,report_mismatch
+        inc     hl
+        inc     de
+        inc     c
+        djnz    .compare
+
+        ld      hl,(chunk_left)
+        ld      a,h
+        or      a
+        jr      z,.last
+        dec     h
+        ld      (chunk_left),hl
+        ld      hl,page_ptr + 1
+        inc     (hl)
+        call    next_page
+        ld      hl,count
+        dec     (hl)
+        jr      nz,.vpage
+        jr      .vchunk
+.last:
+        call    next_page
+        jr      .vchunk
+
+.vdone:
+        call    check_all_pages
+        ld      a,13
+        rst     $10
+        ret
+
+; The verify found a difference at byte C of page cur_page. Print the
+; address, cur_page * 256 + C, and stop.
+report_mismatch:
+        ld      de,msg_bad_hex
+        ld      hl,cur_page + BAD_HEX_BYTES - 2
+        ld      b,BAD_HEX_BYTES - 1
+.page:
+        ld      a,(hl)
+        call    hex_byte
+        dec     hl
+        djnz    .page
+        ld      a,c
+        call    hex_byte
+        ld      a,13
+        rst     $10
+        call    print_target
+        ld      hl,msg_bad_at
+        call    print_msg
+        ld      hl,msg_verify_fail
+        jp      err_custom
+
+; On every exit of a tool that writes: report a flash left incomplete,
+; close the file and restore the CPU speed. The flag is cleared first, so
+; an error while printing the report cannot print it again.
+cleanup_write:
+        ld      a,(incomplete)
+        or      a
+        jp      z,close_and_restore
+        xor     a
+        ld      (incomplete),a
+        ld      a,13
+        rst     $10
+        call    print_target
+        ld      hl,msg_incomplete
+        call    print_msg
+        jp      close_and_restore
+
+; Close the file after a good write, so cleanup no longer reports the
+; flash incomplete.
+write_done:
+        ld      a,(handle)
+        ld      hl,handle
+        ld      (hl),$ff
+        ESX     F_CLOSE
+        xor     a
+        ld      (incomplete),a
+        ret
+
+; Set file_pages to the size of the open file in 256-byte pages, rounded
+; up. Returns it in A:HL (A = bits 23-16).
+get_file_pages:
+        ld      a,(handle)
+        ld      hl,statbuf
+        ESX     F_FSTAT
+        jp      c,err_esx
+        ld      hl,(statbuf + 8)        ; size bits 23-8
+        ld      a,(statbuf + 10)        ; size bits 31-24
+        ld      c,a
+        ld      a,(statbuf + 7)         ; size bits 7-0
+        or      a
+        jr      z,.whole
+        inc     hl
+        ld      a,h
+        or      l
+        jr      nz,.whole
+        inc     c
+        jr      nz,.whole
+        dec     c                       ; above 2^32 - 256: keep the most
+        dec     hl
+.whole:
+        ld      (file_pages),hl
+        ld      a,c
+        ld      (file_pages + 2),a
+        ret
+
+; Return A:HL = file_pages rounded up to whole 32K blocks.
+blocks_end:
+        ld      hl,(file_pages)
+        ld      a,(file_pages + 2)
+        ld      de,PAGES_PER_BLOCK - 1
+        add     hl,de
+        adc     a,0
+        ld      e,a
+        ld      a,l
+        and     $100 - PAGES_PER_BLOCK
+        ld      l,a
+        ld      a,e
+        ret
+
+; Set cur_page to 0: the first page of the range.
+first_page_rel:
+        ld      hl,0
+        ld      (cur_page),hl
+        xor     a
+        ld      (cur_page + 2),a
+        ret
+
+; Z if cur_page equals the 3-byte page number at DE.
+cur_page_is:
+        ld      hl,cur_page
+        ld      b,3
+.byte:
+        ld      a,(de)
+        cp      (hl)
+        ret     nz
+        inc     hl
+        inc     de
+        djnz    .byte
+        ret
+
+; Set the file position back to the start.
+rewind:
+        ld      a,(handle)
+        ld      bc,0
+        ld      de,0
+        ld      l,0                     ; from the start
+        ESX     F_SEEK
+        jp      c,err_esx
+        ret
+
+; Read the next chunk of the file into buffer. Returns Z at the end of the
+; file. Otherwise returns HL = buffer, chunk_left = bytes read, and count =
+; pages in the chunk; the last page is padded with $FF.
+read_file_chunk:
+        ld      a,(handle)
+        ld      hl,buffer
+        ld      bc,CHUNK_SIZE
+        ESX     F_READ
+        jp      c,err_esx
+        ld      (chunk_left),bc
+        ld      a,b
+        or      c
+        ret     z
+        ld      hl,buffer
+        add     hl,bc
+.pad:
+        ld      a,l
+        or      a
+        jr      z,.padded
+        ld      (hl),$ff
+        inc     hl
+        jr      .pad
+.padded:
+        ld      a,h
+        sub     buffer >> 8
+        ld      (count),a               ; NZ
+        ld      hl,buffer
+        ret
+
+; Move on to the next page, with a dot for each 128K.
+next_page:
+        ld      hl,(cur_page)
+        inc     hl
+        ld      (cur_page),hl
+        ld      a,h
+        or      l
+        jr      nz,progress
+        ld      hl,cur_page + 2
+        inc     (hl)
+        ; fall through to progress
+
+; A dot when cur_page is a multiple of 512 pages (128K).
+progress:
+        ld      a,(cur_page)
+        or      a
+        ret     nz
+        ld      a,(cur_page + 1)
+        and     1
+        ret     nz
+        ld      a,'.'
+        rst     $10
+        ret
+
+; Every page of the file must have been handled.
+check_all_pages:
+        ld      de,file_pages
+        call    cur_page_is
+        ret     z
+        ld      hl,msg_changed
+        jp      err_custom
+
+; ***************************************************************************
+; * Keyboard                                                                *
+; ***************************************************************************
+
+; Print "Press Y" and wait for a key. Y, and only Y, goes on; any other key
+; stops before anything is written.
+ask_yes:
+        ld      hl,msg_press_y
+        call    print_msg
+        call    get_yes
+        push    af
+        ld      a,13
+        rst     $10
+        pop     af
+        ld      hl,msg_stopped
+        jp      nz,err_custom
+        ret
+
+; Wait until no key has been down for a while, so a key still held from
+; before cannot answer, then wait for a key. Returns Z if Y is the only
+; key down.
+get_yes:
+.release:
+        ld      de,0                    ; 65536 reads in a row with no key
+.quiet:
+        xor     a
+        in      a,($fe)                 ; all rows
+        cpl
+        and     $1f
+        jr      nz,.release
+        dec     de
+        ld      a,d
+        or      e
+        jr      nz,.quiet
+.press:
+        xor     a
+        in      a,($fe)
+        cpl
+        and     $1f
+        jr      z,.press
+        ld      de,4096                 ; let the other keys of a chord land
+.settle:
+        dec     de
+        ld      a,d
+        or      e
+        jr      nz,.settle
+        ld      bc,$fefe                ; row by row
+.row:
+        in      a,(c)
+        cpl
+        and     $1f
+        ld      d,a
+        ld      e,0                     ; keys expected down in this row
+        ld      a,b
+        cp      $df
+        jr      nz,.compare
+        ld      e,$10                   ; row $DF bit 4: Y
+.compare:
+        ld      a,d
+        cp      e
+        ret     nz
+        rlc     b
+        ld      a,b
+        cp      $fe
+        jr      nz,.row
+        ret                             ; Z
+
 ; ***************************************************************************
 ; * Helpers                                                                 *
 ; ***************************************************************************
@@ -376,8 +892,35 @@ handle:         db      $ff
 xfer_dest:      dw      0
 idbuf:          ds      3
 cmdbuf:         ds      5               ; command and address bytes
+addr4b:         db      0               ; 1: 4 address bytes
+incomplete:     db      0               ; 1 once the erase has started
+first_page:     ds      3               ; first page of the write range
+end_page:       ds      3               ; first page after the write range
+abs_page:       ds      3
+erase_end:      ds      3               ; cur_page after the last erase
+file_pages:     ds      3
+cur_page:       ds      3               ; page in the write range
+page_ptr:       dw      0
+chunk_left:     dw      0
+count:          db      0
+poll_high:      db      0
+status:         db      0
+statbuf:        ds      11
 
 msg_not_next:   db      "Not a ZX Spectrum Nex", 't' | $80
 msg_bad_board:  db      "Unknown board I", 'D' | $80
 msg_bad_type:   db      "Unknown machine typ", 'e' | $80
+msg_id:         db      "Flash ID "
+msg_id_hex:     db      "xx xx xx", 13, 0
+msg_erase:      db      "Erase  ", 0
+msg_write:      db      "Write  ", 0
+msg_verify:     db      "Verify ", 0
+msg_incomplete: db      " is now incomplete", 13, 0
+msg_press_y:    db      "Press Y to write it. Any other", 13
+        db      "key stops.", 0
+
 msg_no_flash:   db      "No flash foun", 'd' | $80
+msg_timeout:    db      "Flash timeou", 't' | $80
+msg_changed:    db      "File size change", 'd' | $80
+msg_verify_fail: db     "Verify faile", 'd' | $80
+msg_stopped:    db      "Stopped, nothing writte", 'n' | $80

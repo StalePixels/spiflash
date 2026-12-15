@@ -30,10 +30,35 @@ CS_FLASH        equ     $7f
 CS_NONE         equ     $ff
 SPEED_28MHZ     equ     3
 
+; Flash commands. The second command of each pair takes a 4-byte address.
 FLASH_READ_ID   equ     $9f             ; JEDEC ID: maker, type, capacity
+FLASH_READ      equ     $03
+FLASH_READ4B    equ     $13
+FLASH_WREN      equ     $06
+FLASH_WRDI      equ     $04
+FLASH_STATUS    equ     $05
+FLASH_ERASE32   equ     $52
+FLASH_ERASE32_4B equ    $5c
+FLASH_PROG      equ     $02
+FLASH_PROG4B    equ     $12
 
-; BASIC system variable that holds a RST $08 + error code pair.
-RAMRST          equ     $5b5d
+; JEDEC capacity byte n means 2^n bytes.
+CAP_16MB        equ     $18             ; the largest with 3-byte addresses
+CAP_32MB        equ     $19
+
+PAGES_PER_BLOCK equ     128             ; 256-byte pages in a 32K erase block
+
+; Status polls before a busy flash counts as failed, in units of 65536.
+; One poll takes about 10 microseconds at 28 MHz, so this is about 20 s,
+; well above the longest erase time in either chip's data sheet.
+POLL_LIMIT      equ     32
+
+; f_open mode: read access, open an existing file.
+MODE_READ       equ     $01
+
+; BASIC system variables.
+RAMRST          equ     $5b5d           ; holds a RST $08 + error code pair
+SCR_CT          equ     $5c8c           ; lines left before the scroll? prompt
 
         macro   ESX code
         rst     $08

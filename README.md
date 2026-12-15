@@ -113,7 +113,7 @@ The dot commands are `build/SPIFLASH` and `build/BOOTCORE`. Copy them to `C:/DOT
 
 The flash interface these tools use is not a public one. The core documents port 0xE7 bit 7, the flash select, as "internal use only", and it only works in config mode (NextReg 0x03 bits 2:0 = 111). Both enter config mode with interrupts off for each flash command, and leave it again before they use the SD card.
 
-`.SPIFLASH` only reads the flash. The only commands it sends to the chip are 0x9F (read ID), 0x03 (read) and 0x13 (read with a 32-bit address). It has no code to enable writes, erase or program the chip.
+A backup with `.SPIFLASH` only reads the flash. The only commands it sends to the chip are 0x9F (read ID), 0x03 (read) and 0x13 (read with a 32-bit address).
 
 `.bootcore` erases and programs the flash, with the same commands as the firmware: 0x06 (write enable), 0x52 or 0x5C (erase 32 KB), 0x02 or 0x12 (program 256 bytes), 0x05 (read status) and 0x04 (write disable). The second command of each pair takes a 32-bit address and is used on 32 MB chips.
 
