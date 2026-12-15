@@ -14,10 +14,14 @@
 ; firmware does (cores.c), and only after the whole write reads back equal
 ; to the file.
 ;
+; A core whose folder holds a core.cfg is started by the firmware instead,
+; the way .CORE starts a core, so the firmware loads what core.cfg asks for
+; first (see check_handover).
+;
 ; Settings come from C:/sys/bootcore.cfg, an INI file of key=value lines.
 ; default_slot=N is the slot to use when the command line has no -s.
 ;
-; Usage: .bootcore [-s N] [PATH]
+; Usage: .bootcore [-s N] [PATH [FILE]]
 ;        .bootcore -h
 
         DEVICE  NOSLOT64K
@@ -41,12 +45,27 @@ LINE_MAX        equ     254
 ; The verify failure reports the offset in the slot as 3 bytes.
 BAD_HEX_BYTES   equ     3
 
+; The firmware's COREBOOT record (misc.h in the firmware source): "COREBOOT",
+; the core folder and the file for the core, 16 bytes each, padding, and a
+; checksum byte that makes all 128 bytes add up to COREBOOT_SUM. .CORE
+; writes names of up to 15 characters, so each one ends with a 0.
+COREBOOT_SIZE   equ     128
+COREBOOT_NAME   equ     16
+COREBOOT_SUM    equ     $cb
+
+; F_READDIR returns the long name, then the short name (NextZXOS 2.07 on).
+DIR_LFN_SHORT   equ     $18
+ATTR_DIR        equ     $10
+MIN_NEXTZXOS    equ     $0207
+
 ; Fixed buffers at the top of the 8K dot command area. Not part of the file.
 fname           equ     $3600           ; 256 bytes, path of the core file
 argbuf          equ     $3700           ; 256 bytes, one argument
 pagebuf         equ     argbuf          ; 256 bytes, flash page read back
 linebuf         equ     argbuf          ; 256 bytes, settings file line
 buffer          equ     $3800           ; CHUNK_SIZE bytes, file data
+dirent          equ     buffer + 256    ; one F_READDIR entry, after the
+                                        ; F_GETCWD path at buffer
 
         org     $2000
 
@@ -73,14 +92,39 @@ start:
         ld      a,(argbuf)
         cp      '-'
         jr      z,.option
-        ld      a,(fname)               ; only one path
+        ld      a,(fname)               ; the first one is PATH
         or      a
-        jp      nz,show_usage
+        jr      nz,.file
         push    hl
         ld      hl,argbuf
         ld      de,fname
         ld      bc,256
         ldir
+        pop     hl
+        jr      .next_arg
+
+; The second one is FILE. It goes into the COREBOOT record as .CORE puts it
+; there: upper case, at most 15 characters.
+.file:
+        ld      a,(cb_file)             ; only one FILE
+        or      a
+        jp      nz,show_usage
+        push    hl
+        ld      hl,argbuf
+        ld      de,cb_file
+        ld      b,COREBOOT_NAME
+.file_char:
+        ld      a,(hl)
+        call    upcase
+        ld      (de),a
+        or      a
+        jr      z,.file_done
+        inc     hl
+        inc     de
+        djnz    .file_char
+        ld      hl,msg_file_long
+        jp      err_custom
+.file_done:
         pop     hl
         jr      .next_arg
 
@@ -229,6 +273,7 @@ start:
         jp      nz,err_custom
         call    check_part
         call    check_size
+        call    check_handover
 
         ld      hl,msg_slot
         call    print_msg
@@ -282,7 +327,8 @@ start:
         call    write_flash
 
 ; ---------------------------------------------------------------------------
-; The slot holds the file. Start it.
+; The slot holds the file. Start it: through the firmware if the folder has
+; a core.cfg, or else directly.
 ; ---------------------------------------------------------------------------
 
         call    write_done
@@ -290,6 +336,10 @@ start:
         ld      hl,msg_start
         call    print_msg
         call    print_slot
+
+        ld      a,(handover)
+        or      a
+        jp      nz,firmware_start
 
         di
         nextreg NR_MACHINE_TYPE,CONFIG_MODE_ON
@@ -608,6 +658,266 @@ check_size:
         jp      err_custom
 
 ; ***************************************************************************
+; * core.cfg: start the core through the firmware                           *
+; ***************************************************************************
+
+; A core.cfg in the core's folder asks for start-up loading: resource=,
+; userfile= and config= lines put files and settings into SRAM before the
+; core starts (bootCore in the firmware's cores.c). The firmware does that
+; in its cores module, with nothing of NextZXOS left in memory. A dot
+; command cannot: the pages those lines name start at SRAM page 0, under
+; the ROM and DivMMC area that the MMU cannot reach, and pages 8-15 hold
+; esxDOS and this command. So .bootcore does what .CORE does: it leaves a
+; COREBOOT record in AltROM0 and makes a hard reset. The firmware then
+; finds the folder, processes core.cfg, with its own file picker for a
+; userfile= line when no FILE is given, and starts the folder's slot.
+;
+; The firmware only knows folders C:/machines/DIR that hold the board's
+; core file: core.bit on KS1, core2.bit on KS2, core3.bit on KS3 (board
+; table in TBBLUE.FW). It finds the slot of a folder by the design name in
+; the .bit header, and skips DIR = NEXT. DIR goes in the record as its
+; short name, in upper case, as .CORE sends it.
+;
+; Every check is made here, before anything is erased. Sets handover when
+; the core starts through the firmware. No core.cfg: the core starts
+; directly, and FILE is refused.
+check_handover:
+        ld      hl,fname                ; argbuf = fname with its last part
+        ld      de,argbuf               ; replaced by core.cfg
+        ld      b,d
+        ld      c,e                     ; BC = after the last / or :
+.copy:
+        ld      a,(hl)
+        ld      (de),a
+        inc     hl
+        inc     de
+        or      a
+        jr      z,.copied
+        cp      '/'
+        jr      z,.sep
+        cp      ':'
+        jr      nz,.copy
+.sep:
+        ld      b,d
+        ld      c,e
+        jr      .copy
+.copied:
+        push    bc
+        ld      d,b
+        ld      e,c
+        ld      hl,core_cfg
+        ld      bc,core_cfg_end - core_cfg
+        ldir
+        ld      a,'*'
+        ld      hl,argbuf
+        ld      b,MODE_READ
+        ESX     F_OPEN
+        pop     de
+        jr      nc,.has_cfg
+        ld      a,(cb_file)
+        or      a
+        ret     z                       ; no core.cfg: start directly
+        ld      hl,msg_file_no_cfg
+        jp      err_custom
+.has_cfg:
+        push    de
+        ESX     F_CLOSE
+        pop     de
+        dec     d                       ; argbuf - $100 = fname: the file
+        ld      hl,(core_file)          ; name, which must be the board's
+        call    str_ieq
+        jp      nz,.layout
+
+        ESX     M_DOSVERSION            ; DIR_LFN_SHORT needs 2.07
+        jr      c,.old_os
+        ld      hl,'N' << 8 | 'X'
+        or      a
+        sbc     hl,bc
+        jr      nz,.old_os
+        ex      de,hl
+        ld      de,MIN_NEXTZXOS
+        sbc     hl,de                   ; Fc=0 from the equal compare
+        jr      nc,.os_ok
+.old_os:
+        ld      hl,msg_old_os
+        jp      err_custom
+.os_ok:
+
+; The folder of the file, as NextZXOS names it, must be C:/machines/DIR.
+        ld      a,$ff
+        ld      de,fname
+        ld      hl,buffer
+        ESX     F_GETCWD
+        jp      c,err_esx
+        ld      hl,buffer
+        inc     hl
+        ld      a,(hl)
+        dec     hl
+        cp      ':'
+        jr      nz,.no_drive
+        ld      a,(hl)
+        call    upcase
+        cp      'C'
+        jp      nz,.layout
+        inc     hl
+        inc     hl
+.no_drive:
+        ld      de,machines_part
+.prefix:
+        ld      a,(de)
+        or      a
+        jr      z,.dir
+        ld      c,a
+        ld      a,(hl)
+        call    upcase
+        cp      c
+        jp      nz,.layout
+        inc     hl
+        inc     de
+        jr      .prefix
+.dir:
+        ld      d,h                     ; DE = DIR
+        ld      e,l
+.dir_end:
+        ld      a,(hl)
+        or      a
+        jr      z,.dir_done
+        inc     hl
+        cp      '/'
+        jr      nz,.dir_end
+        dec     hl
+        ld      (hl),0
+        inc     hl
+        ld      a,(hl)
+        or      a
+        jp      nz,.layout              ; a folder below DIR
+.dir_done:
+        ld      a,(de)
+        or      a
+        jp      z,.layout
+
+; Find the short name of DIR: DIR may be its long or its short name.
+        push    de
+        ld      a,'*'
+        ld      hl,machines_dir
+        ld      b,DIR_LFN_SHORT
+        ESX     F_OPENDIR
+        pop     de
+        jp      c,err_esx
+        ld      (dir_handle),a
+.entry:
+        push    de
+        ld      a,(dir_handle)
+        ld      hl,dirent
+        ESX     F_READDIR
+        pop     de
+        jp      c,err_esx
+        or      a
+        jr      z,.not_found
+        ld      a,(dirent)
+        and     ATTR_DIR
+        jr      z,.entry
+        ld      hl,dirent + 1           ; the long name
+        call    str_ieq
+        push    af
+        call    skip_str                ; HL = the short name
+        pop     af
+        jr      z,.found
+        call    str_ieq
+        jr      nz,.entry
+.found:
+        ld      de,cb_dir
+        ld      b,COREBOOT_NAME - 1
+.short:
+        ld      a,(hl)
+        call    upcase
+        ld      (de),a
+        or      a
+        jr      z,.close
+        inc     hl
+        inc     de
+        djnz    .short
+        xor     a
+        ld      (de),a
+.close:
+        ld      a,(dir_handle)
+        ESX     F_CLOSE
+        ld      hl,cb_dir
+        ld      de,dir_next
+        call    str_eq
+        jp      z,.layout
+        ld      a,1
+        ld      (handover),a
+        ret
+
+.not_found:
+        ld      a,(dir_handle)
+        ESX     F_CLOSE
+.layout:
+        ld      hl,msg_layout_hint
+        call    print_msg
+        ld      hl,(core_file)
+        call    print_msg
+        ld      a,13
+        rst     $10
+        ld      hl,msg_layout
+        jp      err_custom
+
+; Hand the start over to the firmware, as .CORE does. The COREBOOT record
+; must go into AltROM0, which takes writes at 0x0000-0x3FFF only when the
+; DivMMC is not paged in there, so the launcher runs from BASIC workspace
+; after the dot command has ended (RST $20).
+firmware_start:
+        ld      hl,cb_record            ; checksum: all 128 bytes add up
+        ld      b,COREBOOT_SIZE - 1     ; to COREBOOT_SUM
+        xor     a
+.sum:
+        add     a,(hl)
+        inc     hl
+        djnz    .sum
+        neg
+        add     a,COREBOOT_SUM
+        ld      (hl),a
+        ld      bc,launcher_end - launcher
+        push    bc
+        rst     $18                     ; BC_SPACES: DE = room in workspace
+        dw      BC_SPACES
+        pop     bc
+        ld      hl,launcher
+        push    de
+        ldir
+        pop     hl
+        rst     $20                     ; end the dot command, run HL
+
+; Runs from BASIC workspace, entered with HL = its own address. The same
+; code as the launcher in .CORE.
+launcher:
+        di
+        nextreg NR_ALTROM,$d0           ; AltROM0 on for writes
+        add     hl,cb_record - launcher
+        ld      de,0
+        ld      bc,COREBOOT_SIZE
+        ldir                            ; the record into AltROM0
+        ld      bc,NR_SELECT
+        ld      a,NR_RESET
+        out     (c),a
+        inc     b
+        in      a,(c)
+        and     $80                     ; keep the expansion bus reset bit
+        or      $02                     ; hard reset
+        out     (c),a
+.wait:
+        jr      .wait
+cb_record:
+        db      "COREBOOT"
+cb_dir:         ds      COREBOOT_NAME   ; core folder, short name
+cb_file:        ds      COREBOOT_NAME   ; FILE, or empty
+        ds      COREBOOT_SIZE - 8 - 2 * COREBOOT_NAME - 1
+cb_sum:         db      0
+launcher_end:
+        ASSERT  cb_sum - cb_record == COREBOOT_SIZE - 1, COREBOOT record size
+
+; ***************************************************************************
 ; * Confirms for slots 0-7 (undocumented on purpose, see -d)                *
 ; ***************************************************************************
 
@@ -834,6 +1144,46 @@ trim_end:
         pop     hl
         ret
 
+; Z if the null-terminated texts at HL and DE are equal, ignoring the case
+; of letters. HL and DE are kept.
+str_ieq:
+        push    hl
+        push    de
+.next:
+        ld      a,(de)
+        call    upcase
+        ld      c,a
+        ld      a,(hl)
+        call    upcase
+        cp      c
+        jr      nz,.done
+        or      a
+        jr      z,.done
+        inc     hl
+        inc     de
+        jr      .next
+.done:
+        pop     de
+        pop     hl
+        ret
+
+; A = the character in A, with a-z made upper case.
+upcase:
+        cp      'a'
+        ret     c
+        cp      'z' + 1
+        ret     nc
+        and     $df
+        ret
+
+; Move HL past the next 0.
+skip_str:
+        ld      a,(hl)
+        inc     hl
+        or      a
+        jr      nz,skip_str
+        ret
+
 ; Z if the null-terminated texts at HL and DE are equal. HL and DE are kept.
 str_eq:
         push    hl
@@ -912,13 +1262,16 @@ parse_dec:
 ; * Boards                                                                  *
 ; ***************************************************************************
 
-; Copied to board..part_name.
+; Copied to board..core_file.
 board_ks1:      db      31, CAP_16MB
                 dw      2048, part_ks1  ; 512K slots
+                dw      core_bit
 board_ks2:      db      14, CAP_32MB
                 dw      8704, part_ks2  ; 2176K slots
+                dw      core2_bit
 board_ks3:      db      14, CAP_32MB
                 dw      8704, part_ks3
+                dw      core3_bit
 BOARD_SIZE      equ     board_ks2 - board_ks1
 
 part_ks1:       db      "6slx16", 0
@@ -927,6 +1280,13 @@ part_ks3:       db      "7a35t", 0
 
 core_bit:       db      "core.bit", 0
 core_bit_end:
+core2_bit:      db      "core2.bit", 0
+core3_bit:      db      "core3.bit", 0
+core_cfg:       db      "core.cfg", 0
+core_cfg_end:
+machines_part:  db      "/MACHINES/", 0
+machines_dir:   db      "C:/machines", 0
+dir_next:       db      "NEXT", 0
 
 cfg_path:       db      "C:/sys/bootcore.cfg", 0
 key_default:    db      "default_slot", 0
@@ -943,6 +1303,7 @@ last_slot:      db      0
 capacity:       db      0               ; JEDEC capacity byte the board needs
 pages_per_slot: dw      0
 part_name:      dw      0
+core_file:      dw      0               ; the file the firmware uses
 
 slot:           db      0
 have_slot:      db      0               ; 1: -s was given
@@ -964,6 +1325,8 @@ line_len:       db      0
 slot_pages:     dw      0
 part_field:     dw      0
 part_len:       db      0
+handover:       db      0               ; 1: start through the firmware
+dir_handle:     db      0
 
 ; ***************************************************************************
 ; * Messages                                                                *
@@ -973,13 +1336,18 @@ msg_usage:
         db      "BOOTCORE: write a core to a", 13
         db      "flash slot and start it", 13
         db      13
-        db      ".bootcore [-s N] [PATH]", 13
+        db      ".bootcore [-s N] [PATH [FILE]]", 13
         db      "  -s N  write to slot N (8 up)", 13
         db      "  PATH  a core.bit file, or a", 13
         db      "        directory with core.bit", 13
         db      "        (default: current dir)", 13
+        db      "  FILE  a file for the core, as", 13
+        db      "        in .CORE CORENAME FILE", 13
         db      "  -h    show this help", 13
         db      13
+        db      "With a core.cfg in its folder,", 13
+        db      "the firmware loads and starts", 13
+        db      "the core, as .CORE does.", 13
         db      "Without -s, default_slot=N in", 13
         db      "C:/sys/bootcore.cfg is used.", 13, 0
 
@@ -993,6 +1361,8 @@ msg_no_slot_hint:
         db      "Use -s N, or set default_slot=N", 13
         db      "in C:/sys/bootcore.cfg", 13, 0
 msg_board_needs: db     "Board needs ", 0
+msg_layout_hint: db     "With core.cfg the core must be", 13
+        db      "C:/machines/DIR/", 0
 msg_dangerous:  db      "This is Dangerous", 13, 0
 msg_extra_dangerous: db "This is EXTRA Dangerous", 13, 0
 msg_slot0:      db      " has the anti-brick core.", 13
@@ -1012,7 +1382,12 @@ msg_wrong_part: db      "Core for another boar", 'd' | $80
 msg_too_big:    db      "Core too big for slo", 't' | $80
 msg_flash_size: db      "Flash size does not match boar", 'd' | $80
 msg_guard:      db      "Address outside slo", 't' | $80
+msg_file_long:  db      "FILE name too lon", 'g' | $80
+msg_file_no_cfg: db     "FILE needs a core.cf", 'g' | $80
+msg_old_os:     db      "Needs NextZXOS v2.07", '+' | $80
+msg_layout:     db      "Not a firmware core folde", 'r' | $80
 
 code_end:
         ASSERT  code_end <= fname, Code overlaps the path buffer
         ASSERT  buffer + CHUNK_SIZE <= $4000, Buffer overflows the dot command area
+        ASSERT  argbuf == fname + $100, check_handover finds fname from argbuf

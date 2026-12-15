@@ -3,6 +3,7 @@
 ; ***************************************************************************
 
 ; esxDOS hook codes, called as rst $08 + code byte.
+M_DOSVERSION    equ     $88
 M_ERRH          equ     $95
 F_OPEN          equ     $9a
 F_CLOSE         equ     $9b
@@ -11,13 +12,17 @@ F_WRITE         equ     $9e
 F_SEEK          equ     $9f
 F_FSTAT         equ     $a1
 F_OPENDIR       equ     $a3
+F_READDIR       equ     $a4
+F_GETCWD        equ     $a8
 
 ; NextRegs and ports.
 NR_MACHINE_ID   equ     $00
+NR_RESET        equ     $02
 NR_MACHINE_TYPE equ     $03
 NR_CPU_SPEED    equ     $07
 NR_BOARD_ID     equ     $0f
 NR_CORE_BOOT    equ     $10
+NR_ALTROM       equ     $8c
 NR_SELECT       equ     $243b
 PORT_SPI_CS     equ     $e7
 PORT_SPI_DATA   equ     $eb
@@ -60,6 +65,10 @@ MODE_READ       equ     $01
 RAMRST          equ     $5b5d           ; holds a RST $08 + error code pair
 SCR_CT          equ     $5c8c           ; lines left before the scroll? prompt
 FRAMES          equ     $5c78           ; 3 bytes, counts up at 50 Hz
+
+; 48K ROM routine, called with RST $18: makes BC bytes of room in the BASIC
+; workspace and returns DE = its first byte.
+BC_SPACES       equ     $0030
 
         macro   ESX code
         rst     $08

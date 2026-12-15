@@ -40,18 +40,20 @@ While it copies, one line shows the amount copied, the total and the speed, for 
 
 ## BOOTCORE
 
-`.bootcore` writes an FPGA core file into a slot of the flash chip, reads it back to check it, and then starts it. It needs no help from the NextZXOS firmware, so it works on every Next board.
+`.bootcore` writes an FPGA core file into a slot of the flash chip, reads it back to check it, and then starts it. The write needs no help from the NextZXOS firmware, so it works on every Next board. A core with a `core.cfg` is started by the firmware, the same way `.CORE` starts it (see below).
 
 It runs only on a ZX Spectrum Next (NextReg 0x00 = 0x0A). It refuses clones, other machines and emulators, because their slot layout is not known.
 
 ### Usage
 
 ```
-.bootcore [-s N] [PATH]
+.bootcore [-s N] [PATH [FILE]]
 .bootcore -h
 ```
 
 `-s N` is the slot to write. Without `-s`, the command uses `default_slot` from the settings file (see below). There is no built-in default slot: with no `-s` and no `default_slot`, the command stops with "No slot given". PATH is a core file, or a directory that holds `core.bit`. Without PATH, the command uses `core.bit` in the current directory. Put a path with a drive letter in double quotes, for example `.bootcore -s 14 "c:/machines/mycore"`.
+
+FILE is a file for the core, the same as FILE in `.CORE CORENAME FILE`, for example a game for a `userfile=` line in `core.cfg`. It goes to the firmware in upper case and can be up to 15 characters long. FILE needs a `core.cfg` in the core's folder; without one the command stops with "FILE needs a core.cfg".
 
 `-h`, or no arguments, prints the usage.
 
@@ -95,7 +97,20 @@ Before it erases anything, `.bootcore` checks:
 
 The command erases only the 32 KB blocks the file needs, writes the file from the start of the slot, header included, and then reads the slot back and compares it with the file. The erase, the write and the check each show one line with the amount done, the total and the speed, for example `Write 1.5MB/2MB (190KB/s)`. Every flash address goes through one check that refuses anything outside the slot.
 
-When the slot matches the file, the command starts the core, the same way the firmware does.
+When the slot matches the file, the command starts the core. Without a `core.cfg` in the core's folder, it starts the slot directly, the same way the firmware does.
+
+### Cores with core.cfg
+
+The core's folder is the directory of the core file. When it holds a `core.cfg`, the core needs the start-up loading that the firmware gives it: `resource=`, `userfile=` and `config=` lines load files and settings into SRAM before the core starts. The extra cores instructions in the NextZXOS distribution describe these lines. A dot command cannot do this loading, so `.bootcore` hands the start to the firmware exactly as `.CORE` does: it writes a COREBOOT record with the folder name and FILE into AltROM0 and makes a hard reset. The firmware then processes `core.cfg` and starts the core. With a `userfile=` line and no FILE, the firmware shows its own file picker.
+
+This needs:
+
+- NextZXOS v2.07 or later. An older one stops with "Needs NextZXOS v2.07+".
+- The core file at `C:/machines/DIR/`, under the name the firmware uses on the board: `core.bit` on KS1, `core2.bit` on KS2, `core3.bit` on KS3. DIR is a folder directly under `/machines`, and not `next`. Any other place stops with "Not a firmware core folder" and prints the place it needs.
+
+All these checks come before anything is erased.
+
+The firmware finds the slot of a folder by the design name in the `.bit` header, not by the slot that `.bootcore` wrote. If another slot or another folder holds a core with the same design name, the firmware can start a different slot, or show its core menu instead. For example, the QL folders `ql` and `ql1024` ship KS1 cores with the same design name.
 
 If anything goes wrong after the erase has started, the command prints "Slot N is now incomplete" and does not start the core. A failed check also prints the first offset that differs. Write the slot again before you use it.
 
