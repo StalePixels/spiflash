@@ -6,46 +6,20 @@
 ; 0x03 (READ, 24-bit address) and 0x13 (READ4B, 32-bit address). No
 ; write-enable, erase or program command appears anywhere in this code. The
 ; only flash command bytes sent are FLASH_READ_ID, FLASH_READ and
-; FLASH_READ4B, through cmdbuf.
-;
-; Flash access uses an interface the core marks "internal use only"
-; (ports.txt, port 0xE7 bit 7). It needs config mode (NextReg 0x03 bits 2:0 =
-; 111), which the dot command enters and leaves around each SPI command, with
-; interrupts off. esxDOS is only ever called with config mode off.
+; FLASH_READ4B, through cmdbuf. The shared code in common.asm sends only the
+; bytes its caller puts in cmdbuf.
 ;
 ; Usage: .SPIFLASH -b FILE
 ;        .SPIFLASH -h
 
         DEVICE  NOSLOT64K
 
-; esxDOS hook codes, called as rst $08 + code byte.
-M_ERRH          equ     $95
-F_OPEN          equ     $9a
-F_CLOSE         equ     $9b
-F_WRITE         equ     $9e
+        include "defs.asm"
 
 ; f_open mode: write access, create a new file, fail if it exists.
 MODE_CREATE_NEW equ     $02 | $04
 
-; NextRegs and ports.
-NR_MACHINE_ID   equ     $00
-NR_MACHINE_TYPE equ     $03
-NR_CPU_SPEED    equ     $07
-NR_BOARD_ID     equ     $0f
-NR_SELECT       equ     $243b
-PORT_SPI_CS     equ     $e7
-PORT_SPI_DATA   equ     $eb
-
-; NextReg 0x00: the Next core reports $x A, where the high nibble names the
-; hardware (nextreg.txt). $0A is a ZX Spectrum Next.
-MACHINE_ID_NEXT equ     $0a
-CONFIG_MODE_ON  equ     $07             ; bits 2:0 = 111, bit 7 = 0, bit 3 = 0
-CS_FLASH        equ     $7f
-CS_NONE         equ     $ff
-SPEED_28MHZ     equ     3
-
-; The only flash commands this tool sends.
-FLASH_READ_ID   equ     $9f             ; JEDEC ID: maker, type, capacity
+; The only flash commands this tool sends, with FLASH_READ_ID (common.asm).
 FLASH_READ      equ     $03             ; 3 address bytes
 FLASH_READ4B    equ     $13             ; 4 address bytes
 
@@ -54,21 +28,14 @@ CAP_MIN         equ     $10             ; 64 KB
 CAP_MAX_3B      equ     $18             ; 16 MB, the largest with READ
 CAP_32MB        equ     $19             ; 32 MB, read with READ4B
 
-; BASIC system variable that holds a RST $08 + error code pair.
-RAMRST          equ     $5b5d
-
 ; One chunk is read from the flash, then written to the file.
 CHUNK_PAGES     equ     16              ; 256-byte pages per chunk
 CHUNK_SIZE      equ     CHUNK_PAGES * 256
 
 ; Fixed buffers at the top of the 8K dot command area. Not part of the file.
 fname           equ     $2f00           ; 256 bytes, filename argument
+argbuf          equ     fname
 buffer          equ     $3000           ; CHUNK_SIZE bytes, flash data
-
-        macro   ESX code
-        rst     $08
-        db      code
-        endm
 
         org     $2000
 
@@ -77,16 +44,7 @@ buffer          equ     $3000           ; CHUNK_SIZE bytes, flash data
 ; ***************************************************************************
 
 start:
-        ld      (saved_sp),sp
-        ex      de,hl                   ; DE = argument tail
-        ld      bc,NR_SELECT
-        ld      a,NR_CPU_SPEED
-        out     (c),a
-        inc     b
-        in      a,(c)
-        and     3                       ; bits 1:0 = programmed speed
-        ld      (saved_speed),a
-        ex      de,hl
+        call    save_state
 
         ld      a,h
         or      l
@@ -120,45 +78,15 @@ start:
         ld      hl,msg_not_next
         jp      nz,err_custom
 
-        ld      a,NR_MACHINE_TYPE
-        call    read_nextreg
-        and     7
-        ld      hl,msg_bad_type
-        jp      z,err_custom            ; 0: config mode is already on
-        cp      5
-        jp      nc,err_custom
-        ld      (machine_type),a        ; 1-4, written back to leave config mode
-
-        nextreg NR_CPU_SPEED,SPEED_28MHZ
-        ld      hl,errh_handler
-        ESX     M_ERRH
+        call    check_machine_type
+        call    go_turbo
 
 ; ---------------------------------------------------------------------------
 ; Find the flash size: JEDEC ID first, board ID only on a Next with no answer.
 ; ---------------------------------------------------------------------------
 
-        ld      hl,cmdbuf
-        ld      (hl),FLASH_READ_ID
-        ld      hl,idbuf
-        ld      (xfer_dest),hl
-        ld      b,1                     ; command, no address
-        ld      d,3                     ; maker, type, capacity
-        ld      e,1
-        call    spi_xfer
-
-        ld      hl,idbuf                ; 00 00 00 or FF FF FF: no answer
-        ld      a,(hl)
-        inc     hl
-        cp      (hl)
-        jr      nz,.answered
-        inc     hl
-        cp      (hl)
-        jr      nz,.answered
-        or      a
+        call    read_jedec
         jr      z,.no_answer
-        inc     a
-        jr      z,.no_answer
-.answered:
         ld      de,msg_id_hex
         call    id_to_hex
         ld      a,(idbuf + 2)
@@ -296,67 +224,14 @@ start:
         ld      hl,msg_written
         call    print_msg
         and     a                       ; Fc=0, success
-        jr      exit
+        jp      exit
 
 .short:
         ld      hl,msg_short
-        ; fall through to err_custom
-
-; ***************************************************************************
-; * Exits                                                                   *
-; ***************************************************************************
-
-err_custom:                             ; HL = message, last char bit 7 set
-        xor     a
-        scf
-        jr      exit
-
-err_esx:                                ; A = esxDOS error code
-        scf
-        ; fall through to exit
-
-exit:
-        ld      sp,(saved_sp)
-        push    af
-        push    hl
-        call    cleanup
-        pop     hl
-        pop     af
-        ret
-
-show_usage:
-        ld      hl,msg_usage
-        call    print_msg
-        and     a
-        jr      exit
+        jp      err_custom
 
 ; Close the file if it is open, and restore the CPU speed.
-cleanup:
-        ld      a,(handle)
-        cp      $ff
-        jr      z,.closed
-        ld      hl,handle
-        ld      (hl),$ff
-        ESX     F_CLOSE
-.closed:
-        ld      a,(saved_speed)
-        nextreg NR_CPU_SPEED,a
-        ret
-
-; Entered by NextZXOS when a BASIC error (such as BREAK at a scroll? prompt)
-; happens inside RST $10. A = BASIC error code - 1.
-errh_handler:
-        ld      sp,(saved_sp)
-        push    af
-        call    cleanup
-        pop     af
-        ld      h,a
-        ld      l,$cf                   ; RST $08 opcode
-        ld      (RAMRST),hl
-        ld      hl,0
-        ESX     M_ERRH                  ; back to the standard handler
-        rst     $18                     ; raise the error from ROM3
-        dw      RAMRST
+cleanup         equ     close_and_restore
 
 ; ***************************************************************************
 ; * Flash access                                                            *
@@ -388,231 +263,21 @@ read_chunk:
         ld      (xfer_dest),hl
         ld      d,0                     ; 256 bytes
         ld      e,CHUNK_PAGES
-        ; fall through to spi_xfer
+        jp      spi_xfer
 
-; Send the B bytes at cmdbuf to the flash, then read E blocks of D bytes
-; (D = 0: 256) to (xfer_dest). Config mode is on only inside this routine,
-; with interrupts off.
-;
-; The SPI master (spi_master.vhd) runs one byte in 16 CPU clocks and ignores
-; a port 0xEB access that comes before that. OTIR and INIR space their port
-; accesses 21 clocks apart; keep at least 16 clocks between the other ones.
-spi_xfer:
-        ld      a,i                     ; P/V = IFF2
-        jp      pe,.int_state
-        ld      a,i                     ; again: an interrupt accepted during
-                                        ; the first read can show P/V = 0
-.int_state:
-        push    af
-        di
-        nextreg NR_MACHINE_TYPE,CONFIG_MODE_ON
-        ld      a,CS_FLASH
-        out     (PORT_SPI_CS),a
-
-        ld      hl,cmdbuf
-        ld      c,PORT_SPI_DATA
-        otir                            ; send command and address
-        ld      hl,(xfer_dest)
-        in      a,(c)                   ; clock the first byte in
-.block:
-        ld      b,d
-        nop
-        inir
-        dec     e
-        jr      nz,.block
-
-        ld      a,CS_NONE
-        out     (PORT_SPI_CS),a
-        ld      a,(machine_type)
-        nextreg NR_MACHINE_TYPE,a       ; leave config mode
-        pop     af
-        ret     po                      ; interrupts were off
-        ei
-        ret
-
-; ***************************************************************************
-; * Helpers                                                                 *
-; ***************************************************************************
-
-; A = NextReg number. Returns A = its value.
-read_nextreg:
-        ld      bc,NR_SELECT
-        out     (c),a
-        inc     b
-        in      a,(c)
-        ret
-
-; Print the text at HL. It ends with a byte that has bit 7 set, or with 0.
-print_msg:
-        ld      a,(hl)
-        or      a
-        ret     z
-        and     $7f
-        rst     $10
-        bit     7,(hl)
-        ret     nz
-        inc     hl
-        jr      print_msg
-
-; Print HL in decimal, with no leading zeros.
-print_dec:
-        ld      e,0                     ; 1 once a digit has been printed
-        ld      bc,-10000
-        call    .digit
-        ld      bc,-1000
-        call    .digit
-        ld      bc,-100
-        call    .digit
-        ld      bc,-10
-        call    .digit
-        ld      e,1
-        ld      bc,-1
-.digit:
-        ld      a,'0' - 1
-.count:
-        inc     a
-        add     hl,bc
-        jr      c,.count
-        sbc     hl,bc                   ; undo the last step (Fc=0 here)
-        cp      '0'
-        jr      nz,.print
-        inc     e
-        dec     e
-        ret     z                       ; leading zero
-.print:
-        ld      e,1
-        push    de
-        push    hl
-        rst     $10
-        pop     hl
-        pop     de
-        ret
-
-; Write the 3 bytes at idbuf to DE as "xx xx xx".
-id_to_hex:
-        ld      hl,idbuf
-        ld      b,3
-.byte:
-        ld      a,(hl)
-        rrca
-        rrca
-        rrca
-        rrca
-        call    .nibble
-        ld      a,(hl)
-        call    .nibble
-        inc     hl
-        inc     de                      ; skip the space
-        djnz    .byte
-        ret
-.nibble:
-        and     $0f
-        add     a,'0'
-        cp      '9' + 1
-        jr      c,.store
-        add     a,'A' - '9' - 1
-.store:
-        ld      (de),a
-        inc     de
-        ret
-
-; Copy the next argument from the tail at HL to DE, null-terminated. An
-; argument is a run of non-space characters, or text in double quotes.
-; The tail ends at $00, $0d or ':' (outside quotes).
-; Returns Fc=1 and HL after the argument, or Fc=0 if there is none.
-get_arg:
-        ld      b,0                     ; length
-.skip:
-        ld      a,(hl)
-        call    is_end
-        ret     z                       ; Fc=0
-        inc     hl
-        cp      ' '
-        jr      z,.skip
-        cp      '"'
-        jr      z,.quoted
-.plain:
-        ld      (de),a
-        inc     de
-        inc     b
-        jr      z,.too_long
-        ld      a,(hl)
-        call    is_end
-        jr      z,.done
-        cp      ' '
-        jr      z,.done
-        cp      '"'
-        jr      z,.done
-        inc     hl
-        jr      .plain
-.quoted:
-        ld      a,(hl)
-        or      a
-        jr      z,.done
-        cp      $0d
-        jr      z,.done
-        inc     hl
-        cp      '"'
-        jr      z,.done
-        ld      (de),a
-        inc     de
-        inc     b
-        jr      z,.too_long
-        jr      .quoted
-.done:
-        xor     a
-        ld      (de),a
-        cp      b
-        jr      z,.too_long             ; empty argument
-        scf
-        ret
-.too_long:
-        pop     af                      ; drop the return address
-        jp      show_usage
-
-; Z if A ends the argument tail.
-is_end:
-        or      a
-        ret     z
-        cp      $0d
-        ret     z
-        cp      ':'
-        ret
-
-; For the argument in fname: if it is "-x", return A = x in lower case;
-; otherwise return A = 0. HL is kept.
-check_option:
-        ld      a,(fname)
-        cp      '-'
-        jr      nz,.not_option
-        ld      a,(fname + 2)
-        or      a
-        jr      nz,.not_option          ; longer than 2 characters
-        ld      a,(fname + 1)
-        or      $20
-        ret
-.not_option:
-        xor     a
-        ret
+        include "common.asm"
 
 ; ***************************************************************************
 ; * Variables                                                               *
 ; ***************************************************************************
 
-saved_sp:       dw      0
-saved_speed:    db      0
 machine_id:     db      0
-machine_type:   db      0
-handle:         db      $ff
 capacity:       db      0               ; JEDEC capacity byte: 2^n bytes
 read_cmd:       db      0
 addr4b:         db      0               ; 1: 4 address bytes
 end_page:       dw      0               ; flash address bits 31-16 at the end
 page:           dw      0               ; flash address bits 23-8
 page_top:       db      0               ; flash address bits 31-24
-xfer_dest:      dw      0
-idbuf:          ds      3
-cmdbuf:         ds      5               ; command and address bytes
 
 ; ***************************************************************************
 ; * Messages                                                                *
@@ -632,10 +297,6 @@ msg_board:      db      "No flash ID, board ID "
 msg_board_digit: db     "0 used", 13, 0
 msg_written:    db      " KB written", 13, 0
 
-msg_not_next:   db      "Not a ZX Spectrum Nex", 't' | $80
-msg_bad_board:  db      "Unknown board I", 'D' | $80
-msg_bad_type:   db      "Unknown machine typ", 'e' | $80
-msg_no_flash:   db      "No flash foun", 'd' | $80
 msg_short:      db      "Write incomplet", 'e' | $80
 msg_unknown:    db      "Unknown flash "
 msg_unknown_hex: db     "xx xx xx"      ; bit 7 set on the last at run time

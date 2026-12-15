@@ -1,15 +1,18 @@
-# Build the SPIFLASH dot command with sjasmplus.
+# Build the SPIFLASH and BOOTCORE dot commands with sjasmplus.
 
 ASM      ?= sjasmplus
 ASMFLAGS := --zxnext --nologo --msg=war --fullpath
 
 BUILD    := build
-TARGET   := $(BUILD)/SPIFLASH
+TARGETS  := $(BUILD)/SPIFLASH $(BUILD)/BOOTCORE
 
-all: $(TARGET)
+all: $(TARGETS)
 
-$(TARGET): src/spiflash.asm | $(BUILD)
+$(BUILD)/SPIFLASH: src/spiflash.asm src/common.asm src/defs.asm | $(BUILD)
 	$(ASM) $(ASMFLAGS) --raw=$@ --lst=$(BUILD)/spiflash.lst --sld=$(BUILD)/spiflash.sld $<
+
+$(BUILD)/BOOTCORE: src/bootcore.asm src/common.asm src/defs.asm | $(BUILD)
+	$(ASM) $(ASMFLAGS) --raw=$@ --lst=$(BUILD)/bootcore.lst --sld=$(BUILD)/bootcore.sld $<
 
 $(BUILD):
 	mkdir -p $@
