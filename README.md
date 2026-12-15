@@ -36,7 +36,7 @@ Other board IDs stop with "Unknown board ID". On any other machine, no answer st
 
 `-h`, or no arguments, prints the usage.
 
-A dot appears for each 512 KB copied. At the end, the command prints the size written in KB. The CPU runs at 28 MHz during the copy and goes back to its old speed afterwards, also after an error.
+While it copies, one line shows the amount copied, the total and the speed, for example `Read 12.5MB/32MB (85KB/s)`. At the end, the command prints the size written in KB. The CPU runs at 28 MHz during the copy and goes back to its old speed afterwards, also after an error.
 
 ## BOOTCORE
 
@@ -93,7 +93,7 @@ Before it erases anything, `.bootcore` checks:
 
 ### Writing
 
-The command erases only the 32 KB blocks the file needs, writes the file from the start of the slot, header included, and then reads the slot back and compares it with the file. A dot appears for each 128 KB, on separate lines for the erase, the write and the check. Every flash address goes through one check that refuses anything outside the slot.
+The command erases only the 32 KB blocks the file needs, writes the file from the start of the slot, header included, and then reads the slot back and compares it with the file. The erase, the write and the check each show one line with the amount done, the total and the speed, for example `Write 1.5MB/2MB (190KB/s)`. Every flash address goes through one check that refuses anything outside the slot.
 
 When the slot matches the file, the command starts the core, the same way the firmware does.
 

@@ -341,12 +341,12 @@ write_flash:
         ld      a,1
         ld      (incomplete),a
 
-        ld      hl,msg_erase
-        call    print_msg
         call    blocks_end
         ld      (erase_end),hl
         ld      (erase_end + 2),a
-        call    first_page_rel
+        ex      de,hl
+        ld      hl,msg_erase
+        call    status_start
 .erase:
         ld      a,FLASH_WREN
         call    flash_cmd
@@ -369,14 +369,12 @@ write_flash:
         ld      de,erase_end
         call    cur_page_is
         jr      nz,.erase
-        ld      a,13
-        rst     $10
+        call    status_end
 
 ; Program the file from first_page.
-        ld      hl,msg_write
-        call    print_msg
         call    rewind
-        call    first_page_rel
+        ld      hl,msg_write
+        call    status_file
 .wchunk:
         call    read_file_chunk
         jr      z,.wdone
@@ -402,14 +400,12 @@ write_flash:
         jr      .wchunk
 .wdone:
         call    check_all_pages
-        ld      a,13
-        rst     $10
+        call    status_end
 
 ; Read the range back and compare it with the file.
-        ld      hl,msg_verify
-        call    print_msg
         call    rewind
-        call    first_page_rel
+        ld      hl,msg_verify
+        call    status_file
 .vchunk:
         call    read_file_chunk
         jr      z,.vdone
@@ -460,9 +456,7 @@ write_flash:
 
 .vdone:
         call    check_all_pages
-        ld      a,13
-        rst     $10
-        ret
+        jp      status_end
 
 ; The verify found a difference at byte C of page cur_page. Print the
 ; address, cur_page * 256 + C, and stop.
@@ -485,13 +479,17 @@ report_mismatch:
         ld      hl,msg_verify_fail
         jp      err_custom
 
-; On every exit of a tool that writes: report a flash left incomplete,
-; close the file and restore the CPU speed. The flag is cleared first, so
+; On every exit of a tool that writes: report a flash left incomplete, or
+; else end an open status line, then close the file and restore the CPU
+; speed. The flag is cleared first, so
 ; an error while printing the report cannot print it again.
 cleanup_write:
         ld      a,(incomplete)
         or      a
-        jp      z,close_and_restore
+        jr      nz,.report
+        call    status_close
+        jp      close_and_restore
+.report:
         xor     a
         ld      (incomplete),a
         ld      a,13
@@ -613,7 +611,7 @@ read_file_chunk:
         ld      hl,buffer
         ret
 
-; Move on to the next page, with a dot for each 128K.
+; Move on to the next page, and update the status line every 128K.
 next_page:
         ld      hl,(cur_page)
         inc     hl
@@ -625,7 +623,7 @@ next_page:
         inc     (hl)
         ; fall through to progress
 
-; A dot when cur_page is a multiple of 512 pages (128K).
+; Update the status line when cur_page is a multiple of 512 pages (128K).
 progress:
         ld      a,(cur_page)
         or      a
@@ -633,9 +631,7 @@ progress:
         ld      a,(cur_page + 1)
         and     1
         ret     nz
-        ld      a,'.'
-        rst     $10
-        ret
+        jp      status_show
 
 ; Every page of the file must have been handled.
 check_all_pages:
@@ -644,6 +640,265 @@ check_all_pages:
         ret     z
         ld      hl,msg_changed
         jp      err_custom
+
+; ***************************************************************************
+; * Status line                                                             *
+; ***************************************************************************
+
+; Each phase (Read, Erase, Write, Verify) shows one line that is printed
+; again over itself as the work goes on:
+;
+;   Write 12.5MB/32MB (85KB/s)
+;
+; Pages done (cur_page) and the phase total are shown in whole KB below
+; 1 MB, and in MB with one decimal from 1 MB up, with a trailing ".0"
+; dropped. Both are rounded down. The speed is the bytes done in the phase
+; over the frames since it started; with no frame yet, it is left out.
+; Each update goes back to the start of the line with backspaces (code 8)
+; and pads with spaces, so that a shorter line covers a longer one. The
+; cursor stays at the end of the line, so any later message starts after a
+; newline.
+
+; Start a phase: HL = phase name (ends with 0), A:DE = total pages. Sets
+; cur_page to 0 and prints the first line.
+status_start:
+        ld      (st_name),hl
+        ld      (st_total),de
+        ld      (st_total + 2),a
+        ld      a,1
+        ld      (st_open),a
+        xor     a
+        ld      (st_len),a
+        ld      hl,(FRAMES)
+        ld      (st_start),hl
+        call    first_page_rel
+        jr      status_show
+
+; Start a phase over the whole file: HL = phase name.
+status_file:
+        ld      de,(file_pages)
+        ld      a,(file_pages + 2)
+        jr      status_start
+
+; Show the line once more with the final count, then end it.
+status_end:
+        call    status_show
+        ; fall through to status_close
+
+; End the status line with a newline, if one is open.
+status_close:
+        ld      hl,st_open
+        ld      a,(hl)
+        or      a
+        ret     z
+        ld      (hl),0
+        ld      a,13
+        rst     $10
+        ret
+
+; Build the line in st_line and print it over the last one.
+status_show:
+        ld      de,st_line
+        ld      hl,(st_name)
+.name:
+        ld      a,(hl)
+        or      a
+        jr      z,.named
+        ld      (de),a
+        inc     hl
+        inc     de
+        jr      .name
+.named:
+        ld      a,' '
+        ld      (de),a
+        inc     de
+        ld      hl,(cur_page)
+        ld      a,(cur_page + 2)
+        call    fmt_size
+        ld      a,'/'
+        ld      (de),a
+        inc     de
+        ld      hl,(st_total)
+        ld      a,(st_total + 2)
+        call    fmt_size
+
+; The speed in KB/s: pages * 256 / 1024 / (frames / 50) = pages * 25 /
+; frames / 2. At most 9999, which keeps the line inside 31 columns.
+        push    de
+        ld      hl,(cur_page)
+        ld      a,(cur_page + 2)
+        ld      c,a
+        call    mul5
+        call    mul5
+        push    hl
+        pop     ix                      ; C:IX = pages * 25
+        ld      hl,(FRAMES)
+        ld      de,(st_start)
+        or      a
+        sbc     hl,de                   ; frames in this phase
+        ex      de,hl
+        pop     hl                      ; HL = end of the text
+        ld      a,d
+        or      e
+        jr      z,.pad                  ; no frame yet: no speed
+        push    hl
+        call    div24_16                ; C:IX = pages * 25 / frames
+        push    ix
+        pop     hl
+        srl     c
+        rr      h
+        rr      l
+        ld      a,c
+        or      a
+        jr      nz,.clamp
+        ld      de,10000                ; Fc=0 from or a
+        sbc     hl,de
+        add     hl,de                   ; Fc=1 if below 10000
+        jr      c,.speed_ok
+.clamp:
+        ld      hl,9999
+.speed_ok:
+        pop     de
+        ld      a,' '
+        ld      (de),a
+        inc     de
+        ld      a,'('
+        ld      (de),a
+        inc     de
+        call    fmt_dec
+        ld      hl,msg_kb_s
+        ld      bc,msg_kb_s_end - msg_kb_s
+        ldir
+        ex      de,hl
+
+; HL = end of the text. Pad with spaces up to the length printed before.
+.pad:
+        ld      de,st_line
+        or      a
+        sbc     hl,de
+        ld      c,l                     ; C = length
+        add     hl,de
+        ld      a,(st_len)
+        ld      b,a                     ; B = length printed before
+.space:
+        ld      a,c
+        cp      b
+        jr      nc,.back
+        ld      (hl),' '
+        inc     hl
+        inc     c
+        jr      .space
+.back:
+        ld      a,c
+        ld      (st_len),a
+        ld      a,b                     ; back to the start of the line
+        or      a
+        jr      z,.print
+.backspace:
+        push    bc
+        ld      a,8
+        rst     $10
+        pop     bc
+        djnz    .backspace
+.print:
+        ld      hl,st_line
+        ld      b,c
+.char:
+        ld      a,(hl)
+        push    bc
+        push    hl
+        rst     $10
+        pop     hl
+        pop     bc
+        inc     hl
+        djnz    .char
+        ret
+
+; Write the size of A:HL pages to DE: whole KB below 1 MB, otherwise MB with
+; one decimal and a trailing ".0" dropped. Rounded down. DE moves on.
+fmt_size:
+        ld      c,a
+        ld      a,h
+        and     $f0
+        or      c
+        jr      nz,.mb                  ; 4096 pages (1 MB) or more
+        srl     h                       ; KB = pages / 4
+        rr      l
+        srl     h
+        rr      l
+        call    fmt_dec
+        ld      a,'K'
+        jr      .unit
+.mb:
+        push    de
+        call    mul5
+        add     hl,hl
+        rl      c                       ; C:HL = pages * 10
+        ld      l,h
+        ld      h,c
+        ld      b,4
+.shift:
+        srl     h
+        rr      l
+        djnz    .shift                  ; HL = MB * 10 = pages * 10 / 4096
+        pop     de
+        call    fmt_dec                 ; at least 2 digits
+        dec     de
+        ld      a,(de)                  ; the tenths digit
+        cp      '0'
+        jr      z,.whole                ; ".0" is dropped
+        ex      de,hl
+        ld      (hl),'.'
+        inc     hl
+        ld      (hl),a
+        inc     hl
+        ex      de,hl
+.whole:
+        ld      a,'M'
+.unit:
+        ld      (de),a
+        inc     de
+        ld      a,'B'
+        ld      (de),a
+        inc     de
+        ret
+
+; C:HL = C:HL * 5, 24 bits. Uses A, B and DE.
+mul5:
+        ld      d,h
+        ld      e,l
+        ld      b,c
+        add     hl,hl
+        rl      c
+        add     hl,hl
+        rl      c
+        add     hl,de
+        ld      a,c
+        adc     a,b
+        ld      c,a
+        ret
+
+; C:IX = C:IX / DE, 24 bits by 16. Returns HL = remainder. Uses A and B.
+div24_16:
+        ld      hl,0
+        ld      b,24
+.bit:
+        add     ix,ix
+        rl      c
+        adc     hl,hl
+        jr      c,.sub                  ; above 16 bits: at least DE
+        sbc     hl,de                   ; Fc=0 here
+        jr      nc,.one
+        add     hl,de
+        djnz    .bit
+        ret
+.sub:
+        or      a
+        sbc     hl,de
+.one:
+        inc     ix                      ; bit 0 is 0 after the shift
+        djnz    .bit
+        ret
 
 ; ***************************************************************************
 ; * Keyboard                                                                *
@@ -661,6 +916,8 @@ ask_yes:
         pop     af
         ld      hl,msg_stopped
         jp      nz,err_custom
+        ld      a,$ff                   ; no scroll? prompt, and so no BREAK,
+        ld      (SCR_CT),a              ; from here to the end of the write
         ret
 
 ; Wait until no key has been down for a while, so a key still held from
@@ -738,7 +995,19 @@ print_msg:
 
 ; Print HL in decimal, with no leading zeros.
 print_dec:
-        ld      e,0                     ; 1 once a digit has been printed
+        ld      de,numbuf
+        push    de
+        call    fmt_dec
+        xor     a
+        ld      (de),a
+        pop     hl
+        jp      print_msg
+
+; Write HL in decimal, with no leading zeros, to DE. DE moves on. Uses IX.
+fmt_dec:
+        push    de
+        pop     ix
+        ld      e,0                     ; 1 once a digit has been written
         ld      bc,-10000
         call    .digit
         ld      bc,-1000
@@ -749,6 +1018,10 @@ print_dec:
         call    .digit
         ld      e,1
         ld      bc,-1
+        call    .digit
+        push    ix
+        pop     de
+        ret
 .digit:
         ld      a,'0' - 1
 .count:
@@ -757,17 +1030,14 @@ print_dec:
         jr      c,.count
         sbc     hl,bc                   ; undo the last step (Fc=0 here)
         cp      '0'
-        jr      nz,.print
+        jr      nz,.store
         inc     e
         dec     e
         ret     z                       ; leading zero
-.print:
+.store:
         ld      e,1
-        push    de
-        push    hl
-        rst     $10
-        pop     hl
-        pop     de
+        ld      (ix + 0),a
+        inc     ix
         ret
 
 ; Write the 3 bytes at idbuf to DE as "xx xx xx".
@@ -899,22 +1169,33 @@ end_page:       ds      3               ; first page after the write range
 abs_page:       ds      3
 erase_end:      ds      3               ; cur_page after the last erase
 file_pages:     ds      3
-cur_page:       ds      3               ; page in the write range
+cur_page:       ds      3               ; page in the range, from 0: pages done
 page_ptr:       dw      0
 chunk_left:     dw      0
 count:          db      0
 poll_high:      db      0
 status:         db      0
 statbuf:        ds      11
+numbuf:         ds      6               ; print_dec: up to 5 digits and 0
+
+st_open:        db      0               ; 1 while a status line is open
+st_name:        dw      0               ; phase name
+st_total:       ds      3               ; pages in the phase
+st_start:       dw      0               ; FRAMES when the phase started
+st_len:         db      0               ; characters printed on the line
+st_line:        ds      32
 
 msg_not_next:   db      "Not a ZX Spectrum Nex", 't' | $80
 msg_bad_board:  db      "Unknown board I", 'D' | $80
 msg_bad_type:   db      "Unknown machine typ", 'e' | $80
 msg_id:         db      "Flash ID "
 msg_id_hex:     db      "xx xx xx", 13, 0
-msg_erase:      db      "Erase  ", 0
-msg_write:      db      "Write  ", 0
-msg_verify:     db      "Verify ", 0
+msg_read:       db      "Read", 0
+msg_erase:      db      "Erase", 0
+msg_write:      db      "Write", 0
+msg_verify:     db      "Verify", 0
+msg_kb_s:       db      "KB/s)"
+msg_kb_s_end:
 msg_incomplete: db      " is now incomplete", 13, 0
 msg_press_y:    db      "Press Y to write it. Any other", 13
         db      "key stops.", 0

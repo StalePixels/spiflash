@@ -154,6 +154,13 @@ start:
         jp      c,err_esx
         ld      (handle),a
 
+        ld      hl,(end_high)           ; the chip has end_high * 256 pages
+        ld      a,h
+        ld      d,l
+        ld      e,0
+        ld      hl,msg_read
+        call    status_start
+
 .chunk:
         call    read_flash_chunk
 
@@ -169,29 +176,28 @@ start:
         cp      CHUNK_SIZE / 256
         jr      nz,.short
 
-        ld      hl,(page)               ; next chunk
+        ld      hl,(cur_page)           ; next chunk
         ld      de,CHUNK_PAGES
         add     hl,de
-        ld      (page),hl
+        ld      (cur_page),hl
         jr      nc,.no_carry
-        ld      a,(page_top)
+        ld      a,(cur_page + 2)
         inc     a
-        ld      (page_top),a
+        ld      (cur_page + 2),a
 .no_carry:
-        ld      a,l                     ; one mark per 512K (0x800 pages)
+        ld      a,l                     ; an update per 512K (0x800 pages)
         or      a
-        jr      nz,.no_mark
+        jr      nz,.no_update
         ld      a,h
         and     $07
-        jr      nz,.no_mark
-        ld      a,'.'
-        rst     $10
-.no_mark:
-        ld      hl,(page + 1)           ; flash address bits 31-16
+        call    z,status_show
+.no_update:
+        ld      hl,(cur_page + 1)       ; flash address bits 31-16
         ld      de,(end_high)
         or      a
         sbc     hl,de
         jr      nz,.chunk
+        call    status_end
 
         ld      a,(handle)
         ld      hl,handle
@@ -199,8 +205,6 @@ start:
         ESX     F_CLOSE
         jp      c,err_esx
 
-        ld      a,13
-        rst     $10
         ld      a,(capacity)            ; size in KB = 1 << (n - 10)
         sub     10
         ld      b,a
@@ -366,8 +370,8 @@ identify:
 ; * Flash access                                                            *
 ; ***************************************************************************
 
-; Read one chunk: CHUNK_SIZE bytes from flash address (page_top:page) * 256
-; into buffer.
+; Read one chunk: CHUNK_SIZE bytes from flash address cur_page * 256 into
+; buffer.
 read_flash_chunk:
         ld      hl,cmdbuf               ; build the read command
         ld      a,(read_cmd)
@@ -377,12 +381,12 @@ read_flash_chunk:
         ld      a,(addr4b)
         or      a
         jr      z,.addr24
-        ld      a,(page_top)            ; A31-A24
+        ld      a,(cur_page + 2)        ; A31-A24
         ld      (hl),a
         inc     hl
         inc     b
 .addr24:
-        ld      de,(page)
+        ld      de,(cur_page)
         ld      (hl),d                  ; A23-A16
         inc     hl
         ld      (hl),e                  ; A15-A8
@@ -405,8 +409,6 @@ mode:           db      0               ; the option: 'b' or 'w'
 capacity:       db      0               ; JEDEC capacity byte: 2^n bytes
 read_cmd:       db      0
 end_high:       dw      0               ; flash address bits 31-16 at the end
-page:           dw      0               ; flash address bits 23-8
-page_top:       db      0               ; flash address bits 31-24
 
 ; ***************************************************************************
 ; * Messages                                                                *
@@ -440,4 +442,3 @@ msg_unknown_hex: db     "xx xx xx"      ; bit 7 set on the last at run time
 code_end:
         ASSERT  code_end <= fname, Code overlaps the filename buffer
         ASSERT  buffer + CHUNK_SIZE <= $4000, Buffer overflows the dot command area
-        ASSERT  page_top == page + 2, page_top must follow page

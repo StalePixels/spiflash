@@ -59,6 +59,7 @@ MODE_READ       equ     $01
 ; BASIC system variables.
 RAMRST          equ     $5b5d           ; holds a RST $08 + error code pair
 SCR_CT          equ     $5c8c           ; lines left before the scroll? prompt
+FRAMES          equ     $5c78           ; 3 bytes, counts up at 50 Hz
 
         macro   ESX code
         rst     $08
