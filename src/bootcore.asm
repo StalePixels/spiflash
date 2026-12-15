@@ -96,7 +96,7 @@ start:
 .next_arg:
         ld      de,argbuf
         call    get_arg
-        jr      nc,.args_done
+        jp      nc,.args_done
         ld      a,(argbuf)
         cp      '-'
         jr      z,.option
@@ -115,8 +115,10 @@ start:
         call    check_option
         cp      'h'
         jp      z,show_usage
+        cp      'd'
+        jr      z,.danger
         cp      's'
-        jr      nz,.unknown
+        jr      nz,.dx
         ld      de,argbuf
         call    get_arg                 ; slot number
         jp      nc,show_usage
@@ -129,6 +131,43 @@ start:
         ld      a,1
         ld      (have_slot),a
         jr      .next_arg
+
+; -d and -dx are undocumented on purpose: not in the usage text, the README
+; or anywhere else. Without the settings they need, each one takes the
+; same path as an unknown switch.
+;   -d   slots 2-7, needs stupid=yes-i-am
+;   -dx  slots 0-7, needs stupid=yes-i-am and extra_stupid=yes-i-am
+.danger:
+        ld      a,(cfg_stupid)
+        or      a
+        jr      z,.unknown
+        ld      b,DANGER
+        jr      .set_danger
+.dx:
+        ld      a,(argbuf + 1)
+        or      $20
+        cp      'd'
+        jr      nz,.unknown
+        ld      a,(argbuf + 2)
+        or      $20
+        cp      'x'
+        jr      nz,.unknown
+        ld      a,(argbuf + 3)
+        or      a
+        jr      nz,.unknown
+        ld      a,(cfg_stupid)
+        ld      b,a
+        ld      a,(cfg_extra)
+        and     b
+        jr      z,.unknown
+        ld      b,DANGER_EXTRA
+.set_danger:
+        ld      a,(danger)              ; the higher of -d and -dx
+        cp      b
+        jp      nc,.next_arg
+        ld      a,b
+        ld      (danger),a
+        jp      .next_arg
 
 .unknown:
         jp      show_usage
@@ -231,6 +270,18 @@ start:
         call    print_msg
         ld      a,13
         rst     $10
+
+        ld      a,(slot)                ; slots 0-7: undocumented, see -d
+        cp      RESERVED_SLOTS
+        jr      nc,.no_confirm
+        ld      hl,msg_dangerous
+        call    confirm
+        ld      a,(slot)
+        cp      2
+        jr      nc,.no_confirm
+        ld      hl,msg_extra_dangerous
+        call    confirm
+.no_confirm:
 
 ; ---------------------------------------------------------------------------
 ; Check the flash chip: it must identify itself and match the board.
@@ -464,7 +515,11 @@ cleanup:
 ; * Checks                                                                  *
 ; ***************************************************************************
 
-; A = slot. Slots 8 up to the board's last slot are allowed.
+; A = slot. Slots 8 up to the board's last slot are allowed. Slots 0-7
+; need -d or -dx (undocumented on purpose), and a slot given with -s:
+; default_slot is always held to 8 and up.
+;   -d   slots 2-7
+;   -dx  slots 0-7
 check_slot:
         ld      b,a
         ld      a,(last_slot)
@@ -473,6 +528,21 @@ check_slot:
         ld      a,b
         cp      RESERVED_SLOTS
         ret     nc
+        ld      a,(have_slot)
+        or      a
+        jr      z,slot_range_error
+        ld      a,(danger)
+        ld      c,a
+        ld      a,b
+        cp      2
+        ld      a,c
+        jr      c,.system
+        or      a                       ; 2-7: -d or -dx
+        ret     nz
+        jr      slot_range_error
+.system:
+        cp      DANGER_EXTRA            ; 0, 1: -dx
+        ret     z
         ; fall through
 
 slot_range_error:
@@ -748,6 +818,89 @@ check_size:
         jp      err_custom
 
 ; ***************************************************************************
+; * Confirms for slots 0-7 (undocumented on purpose, see -d)                *
+; ***************************************************************************
+
+; Print the title at HL and what the slot holds, then wait for a key. Y, and
+; only Y, goes on; any other key stops before anything is written.
+confirm:
+        ld      a,13
+        rst     $10
+        call    print_msg
+        ld      hl,msg_slot
+        call    print_msg
+        call    print_slot
+        ld      a,(slot)
+        ld      hl,msg_slot0
+        or      a
+        jr      z,.what
+        ld      hl,msg_slot1
+        dec     a
+        jr      z,.what
+        ld      hl,msg_slot_sys
+.what:
+        call    print_msg
+        ld      hl,msg_press_y
+        call    print_msg
+        call    get_yes
+        push    af
+        ld      a,13
+        rst     $10
+        pop     af
+        ld      hl,msg_stopped
+        jp      nz,err_custom
+        ret
+
+; Wait until no key has been down for a while, so a key still held from
+; before cannot answer, then wait for a key. Returns Z if Y is the only
+; key down.
+get_yes:
+.release:
+        ld      de,0                    ; 65536 reads in a row with no key
+.quiet:
+        xor     a
+        in      a,($fe)                 ; all rows
+        cpl
+        and     $1f
+        jr      nz,.release
+        dec     de
+        ld      a,d
+        or      e
+        jr      nz,.quiet
+.press:
+        xor     a
+        in      a,($fe)
+        cpl
+        and     $1f
+        jr      z,.press
+        ld      de,4096                 ; let the other keys of a chord land
+.settle:
+        dec     de
+        ld      a,d
+        or      e
+        jr      nz,.settle
+        ld      bc,$fefe                ; row by row
+.row:
+        in      a,(c)
+        cpl
+        and     $1f
+        ld      d,a
+        ld      e,0                     ; keys expected down in this row
+        ld      a,b
+        cp      $df
+        jr      nz,.compare
+        ld      e,$10                   ; row $DF bit 4: Y
+.compare:
+        ld      a,d
+        cp      e
+        ret     nz
+        rlc     b
+        ld      a,b
+        cp      $fe
+        jr      nz,.row
+        ret                             ; Z
+
+; ***************************************************************************
 ; * Settings file                                                           *
 ; ***************************************************************************
 
@@ -868,6 +1021,19 @@ cfg_line:
         call    trim_end
         pop     de
 
+        push    de                      ; undocumented on purpose, see -d
+        ld      de,key_stupid
+        call    str_eq
+        pop     de
+        ld      bc,cfg_stupid
+        jr      z,.yes_i_am
+        push    de
+        ld      de,key_extra
+        call    str_eq
+        pop     de
+        ld      bc,cfg_extra
+        jr      z,.yes_i_am
+
         push    de
         ld      de,key_default
         call    str_eq
@@ -882,6 +1048,16 @@ cfg_line:
 .set:
         ld      a,b
         ld      (cfg_default_state),a
+        ret
+.yes_i_am:
+        ex      de,hl                   ; BC = flag, set if the value matches
+        ld      de,val_yes
+        call    str_eq
+        ld      a,0
+        jr      nz,.flag
+        inc     a
+.flag:
+        ld      (bc),a
         ret
 
 ; Move HL past spaces and tabs.
@@ -1200,6 +1376,9 @@ core_bit_end:
 
 cfg_path:       db      "C:/sys/bootcore.cfg", 0
 key_default:    db      "default_slot", 0
+key_stupid:     db      "stupid", 0     ; undocumented on purpose, see -d
+key_extra:      db      "extra_stupid", 0
+val_yes:        db      "yes-i-am", 0
 
 ; ***************************************************************************
 ; * Variables                                                               *
@@ -1220,6 +1399,13 @@ CFG_SET         equ     1
 CFG_BAD         equ     2
 cfg_default_state: db   CFG_NONE
 cfg_default:    db      0
+cfg_stupid:     db      0               ; 1: stupid=yes-i-am
+cfg_extra:      db      0               ; 1: extra_stupid=yes-i-am
+
+; danger values: the switch given, undocumented on purpose (see -d).
+DANGER          equ     1               ; -d
+DANGER_EXTRA    equ     2               ; -dx
+danger:         db      0
 line_len:       db      0
 incomplete:     db      0               ; 1 once the erase has started
 addr4b:         db      0               ; 1: 4 address bytes
@@ -1272,6 +1458,16 @@ msg_no_slot_hint:
         db      "Use -s N, or set default_slot=N", 13
         db      "in C:/sys/bootcore.cfg", 13, 0
 msg_board_needs: db     "Board needs ", 0
+msg_dangerous:  db      "This is Dangerous", 13, 0
+msg_extra_dangerous: db "This is EXTRA Dangerous", 13, 0
+msg_slot0:      db      " has the anti-brick core.", 13
+        db      "If it is lost, only JTAG or a", 13
+        db      "flash programmer can recover", 13
+        db      "this Next.", 13, 0
+msg_slot1:      db      " has the Next core.", 13, 0
+msg_slot_sys:   db      " is a system slot.", 13, 0
+msg_press_y:    db      "Press Y to write it. Any other", 13
+        db      "key stops.", 0
 
 msg_bad_slot:   db      "Slot out of rang", 'e' | $80
 msg_default_range: db   "default_slot out of rang", 'e' | $80
@@ -1286,6 +1482,7 @@ msg_guard:      db      "Address outside slo", 't' | $80
 msg_timeout:    db      "Flash timeou", 't' | $80
 msg_changed:    db      "File size change", 'd' | $80
 msg_verify_fail: db     "Verify faile", 'd' | $80
+msg_stopped:    db      "Stopped, nothing writte", 'n' | $80
 
 code_end:
         ASSERT  code_end <= fname, Code overlaps the path buffer
