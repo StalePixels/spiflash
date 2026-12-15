@@ -453,10 +453,11 @@ slot_geometry:
         ld      (end_page + 2),a
         ret
 
-; Make fname the path of the core file:
-;   empty               core.bit in the current directory
-;   ends in / or :      core.bit in that directory
-;   names a directory   core.bit in that directory
+; Make fname the path of the core file. The board's core file name
+; (core_file: core.bit, core2.bit or core3.bit) is the default:
+;   empty               that name in the current directory
+;   ends in / or :      that name in that directory
+;   names a directory   that name in that directory
 ;   anything else       that file
 resolve_path:
         ld      hl,fname
@@ -470,7 +471,7 @@ resolve_path:
         jr      .len
 .end:
         ld      a,b
-        cp      256 - 10                ; room for "/core.bit" and the 0
+        cp      256 - 11                ; room for "/core2.bit" and the 0
         ld      hl,msg_long_path
         jp      nc,err_custom
         ld      e,b
@@ -501,9 +502,14 @@ resolve_path:
         inc     hl
 .add_name:
         ex      de,hl
-        ld      hl,core_bit
-        ld      bc,core_bit_end - core_bit
-        ldir
+        ld      hl,(core_file)
+.copy_name:
+        ld      a,(hl)
+        ld      (de),a
+        inc     hl
+        inc     de
+        or      a
+        jr      nz,.copy_name
         ret
 
 ; Check the Xilinx .bit header in buffer, as parseBitstream in the
@@ -1279,7 +1285,6 @@ part_ks2:       db      "7a15t", 0
 part_ks3:       db      "7a35t", 0
 
 core_bit:       db      "core.bit", 0
-core_bit_end:
 core2_bit:      db      "core2.bit", 0
 core3_bit:      db      "core3.bit", 0
 core_cfg:       db      "core.cfg", 0
@@ -1338,8 +1343,9 @@ msg_usage:
         db      13
         db      ".bootcore [-s N] [PATH [FILE]]", 13
         db      "  -s N  write to slot N (8 up)", 13
-        db      "  PATH  a core.bit file, or a", 13
-        db      "        directory with core.bit", 13
+        db      "  PATH  a core file, or a", 13
+        db      "        directory with the board's", 13
+        db      "        core file", 13
         db      "        (default: current dir)", 13
         db      "  FILE  a file for the core, as", 13
         db      "        in .CORE CORENAME FILE", 13
