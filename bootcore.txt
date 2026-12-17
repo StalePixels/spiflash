@@ -1,0 +1,62 @@
+BOOTCORE
+========
+
+Writes a core to a flash slot,
+checks it, and starts it.
+
+ Usage
+.bootcore [opts] [PATH [FILE]]
+
+-s N  slot N (8 up)
+-n    no verify: start the core
+      straight after the write
+-h    help
+PATH  a core file, or a dir
+      with the board's core
+      file (default: cwd)
+FILE  a file for the core, as
+      in .CORE CORENAME FILE
+
+Put PATH in double quotes if
+it has a drive letter:
+.bootcore -s 14 "c:/machines/x"
+
+ Core file
+KS1: core.bit
+KS2: core2.bit
+KS3: core3.bit
+
+ Slots
+KS1: 8 to 31 (512K)
+KS2: 8 to 14 (2176K)
+KS3: 8 to 14 (2176K)
+
+A KS3 has factory cores in
+slots 8 and 9. Back up the
+flash with .SPIFLASH first.
+
+ Settings
+C:/sys/bootcore.cfg
+default_slot=N
+  slot to use without -s
+
+ Checks, before the erase
+- a valid .bit header
+- the core is for this board
+- the core fits the slot
+- the flash answers, and its
+  size matches the board
+
+ core.cfg
+A core with a core.cfg in its
+folder is started by the
+firmware, as .CORE does. It
+needs NextZXOS 2.07 or later,
+and the core file in
+C:/machines/DIR/.
+
+ Errors
+After the erase starts, any
+error prints "Slot N is now
+incomplete". Write the slot
+again before you use it.
