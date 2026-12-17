@@ -47,13 +47,15 @@ It runs only on a ZX Spectrum Next (NextReg 0x00 = 0x0A). It refuses clones, oth
 ### Usage
 
 ```
-.bootcore [-s N] [PATH [FILE]]
+.bootcore [-s N] [-n] [PATH [FILE]]
 .bootcore -h
 ```
 
 `-s N` is the slot to write. Without `-s`, the command uses `default_slot` from the settings file (see below). There is no built-in default slot: with no `-s` and no `default_slot`, the command stops with "No slot given". PATH is a core file, or a directory that holds the board's core file: `core.bit` on KS1, `core2.bit` on KS2, `core3.bit` on KS3. Without PATH, the command uses the board's core file in the current directory. Put a path with a drive letter in double quotes, for example `.bootcore -s 14 "c:/machines/mycore"`.
 
 FILE is a file for the core, the same as FILE in `.CORE CORENAME FILE`, for example a game for a `userfile=` line in `core.cfg`. It goes to the firmware in upper case and can be up to 15 characters long. FILE needs a `core.cfg` in the core's folder; without one the command stops with "FILE needs a core.cfg".
+
+`-n` skips the read-back check after the write (see Writing).
 
 `-h`, or no arguments, prints the usage.
 
@@ -96,6 +98,8 @@ Before it erases anything, `.bootcore` checks:
 ### Writing
 
 The command erases only the 32 KB blocks the file needs, writes the file from the start of the slot, header included, and then reads the slot back and compares it with the file. The erase, the write and the check each show one line with the amount done, the total and the speed, for example `Write 1.5MB/2MB (190KB/s)`. Every flash address goes through one check that refuses anything outside the slot.
+
+`-n` skips the read-back check, so the command starts the core straight after the write. A bad write then starts a bad core.
 
 When the slot matches the file, the command starts the core. Without a `core.cfg` in the core's folder, it starts the slot directly, the same way the firmware does.
 

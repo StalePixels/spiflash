@@ -325,13 +325,14 @@ wait_ready:
 ;   each 32K block:  0x06 write enable, 0x52/0x5C block erase, poll 0x05
 ;                    until bit 0 clears, 0x04 write disable
 ;   each 256 bytes:  0x06, 0x02/0x12 page program, poll 0x05, 0x04
-; then read the range back and compare it with the file. The second command
-; of each pair takes a 4-byte address; it is used when addr4b is set.
+; then read the range back and compare it with the file, unless
+; skip_verify is set. The second command of each pair takes a 4-byte
+; address; it is used when addr4b is set.
 ;
 ; Needs handle, file_pages (not 0), first_page, end_page and addr4b. Every
 ; erase, program and read address goes through guard_cmd. Returns only when
-; the flash holds the file; any error exits, and from the erase on, sets
-; incomplete first.
+; the flash holds the file, or with skip_verify, when the file is
+; programmed; any error exits, and from the erase on, sets incomplete first.
 write_flash:
         ld      a,$ff                   ; no scroll? prompt from here on
         ld      (SCR_CT),a
@@ -401,6 +402,9 @@ write_flash:
 .wdone:
         call    check_all_pages
         call    status_end
+        ld      a,(skip_verify)
+        or      a
+        ret     nz
 
 ; Read the range back and compare it with the file.
         call    rewind
@@ -1164,6 +1168,7 @@ idbuf:          ds      3
 cmdbuf:         ds      5               ; command and address bytes
 addr4b:         db      0               ; 1: 4 address bytes
 incomplete:     db      0               ; 1 once the erase has started
+skip_verify:    db      0               ; 1: write_flash does not read back
 first_page:     ds      3               ; first page of the write range
 end_page:       ds      3               ; first page after the write range
 abs_page:       ds      3

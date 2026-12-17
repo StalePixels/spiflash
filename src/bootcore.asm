@@ -12,7 +12,7 @@
 ;
 ; The core starts with NextReg 0x10 = 0x80 | slot in config mode, as the
 ; firmware does (cores.c), and only after the whole write reads back equal
-; to the file.
+; to the file. -n skips the read-back, and is refused with -d or -dx.
 ;
 ; A core whose folder holds a core.cfg is started by the firmware instead,
 ; the way .CORE starts a core, so the firmware loads what core.cfg asks for
@@ -21,7 +21,7 @@
 ; Settings come from C:/sys/bootcore.cfg, an INI file of key=value lines.
 ; default_slot=N is the slot to use when the command line has no -s.
 ;
-; Usage: .bootcore [-s N] [PATH [FILE]]
+; Usage: .bootcore [-s N] [-n] [PATH [FILE]]
 ;        .bootcore -h
 
         DEVICE  NOSLOT64K
@@ -134,6 +134,12 @@ start:
         jp      z,show_usage
         cp      'd'
         jr      z,.danger
+        cp      'n'
+        jr      nz,.not_n
+        ld      a,1
+        ld      (skip_verify),a
+        jp      .next_arg
+.not_n:
         cp      's'
         jr      nz,.dx
         ld      de,argbuf
@@ -147,7 +153,7 @@ start:
         ld      (slot),a
         ld      a,1
         ld      (have_slot),a
-        jr      .next_arg
+        jp      .next_arg
 
 ; -d and -dx are undocumented on purpose: not in the usage text, the README
 ; or anywhere else. Without the settings they need, each one takes the
@@ -188,6 +194,13 @@ start:
         jp      show_usage
 
 .args_done:
+        ld      a,(skip_verify)         ; -n only without -d and -dx
+        or      a
+        jr      z,.verify_ok
+        ld      a,(danger)
+        or      a
+        jp      nz,show_usage
+.verify_ok:
 
 ; ---------------------------------------------------------------------------
 ; Check the machine and the board.
@@ -1338,24 +1351,18 @@ dir_handle:     db      0
 ; ***************************************************************************
 
 msg_usage:
-        db      "BOOTCORE: write a core to a", 13
-        db      "flash slot and start it", 13
+        db      "BOOTCORE - flash & boot a core", 13
         db      13
-        db      ".bootcore [-s N] [PATH [FILE]]", 13
-        db      "  -s N  write to slot N (8 up)", 13
-        db      "  PATH  a core file, or a", 13
-        db      "        directory with the board's", 13
-        db      "        core file", 13
-        db      "        (default: current dir)", 13
-        db      "  FILE  a file for the core, as", 13
-        db      "        in .CORE CORENAME FILE", 13
-        db      "  -h    show this help", 13
+        db      ".bootcore [opts] [PATH [FILE]]", 13
         db      13
-        db      "With a core.cfg in its folder,", 13
-        db      "the firmware loads and starts", 13
-        db      "the core, as .CORE does.", 13
-        db      "Without -s, default_slot=N in", 13
-        db      "C:/sys/bootcore.cfg is used.", 13, 0
+        db      "-s N  slot N (8+)", 13
+        db      "-n    no verify", 13
+        db      "-h    help", 13
+        db      "PATH  .bit or dir (def: cwd)", 13
+        db      "FILE  as .CORE NAME FILE", 13
+        db      13
+        db      "Config: C:/sys/bootcore.cfg", 13
+        db      "  default_slot=N", 13, 0
 
 msg_slot:       db      "Slot ", 0
 msg_start:      db      "Starting slot ", 0
