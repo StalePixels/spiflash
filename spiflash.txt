@@ -1,0 +1,39 @@
+SPIFLASH
+========
+
+Backs up the whole FPGA flash
+chip to a file: every core, and
+the boot data.
+
+ Usage
+.SPIFLASH -b FILE
+
+-b FILE  write the backup to a
+         new FILE; it never
+         overwrites a file
+-h       help
+
+Put FILE in double quotes if it
+has a space or a drive letter:
+.SPIFLASH -b "c:/flash.bin"
+
+ Backup size
+KS1: 16 MB
+KS2: 32 MB
+KS3: 32 MB
+Other machines: the size that
+the flash chip reports.
+
+The SD card needs that much free
+space.
+
+ Machines
+Every Next board, and the Next
+core on other hardware.
+
+ Errors
+"Unknown flash" shows the three
+ID bytes of a chip that it does
+not know.
+"No flash found": no chip
+answered. Nothing is written.

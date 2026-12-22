@@ -128,6 +128,8 @@ make
 
 The dot commands are `build/SPIFLASH` and `build/BOOTCORE`. Copy them to `C:/DOT/SPIFLASH` and `C:/DOT/BOOTCORE` on the SD card.
 
+`make zips` packs each one for SPUN, with its readme, as `build/spiflash.zip` and `build/bootcore.zip`.
+
 ## Risk
 
 The flash interface these tools use is not a public one. The core documents port 0xE7 bit 7, the flash select, as "internal use only", and it only works in config mode (NextReg 0x03 bits 2:0 = 111). Both enter config mode with interrupts off for each flash command, and leave it again before they use the SD card.
