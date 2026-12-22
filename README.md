@@ -139,3 +139,7 @@ A backup with `.SPIFLASH` only reads the flash. The only commands it sends to th
 `.bootcore` erases and programs the flash, with the same commands as the firmware: 0x06 (write enable), 0x52 or 0x5C (erase 32 KB), 0x02 or 0x12 (program 256 bytes), 0x05 (read status) and 0x04 (write disable). The second command of each pair takes a 32-bit address and is used on 32 MB chips.
 
 A future core could close this path. On such a core no chip answers. On a ZX Spectrum Next the `.SPIFLASH` board ID fallback then writes a file that does not hold the flash contents, and on other machines it stops with "No flash found". `.bootcore` stops with "No flash found" and writes nothing.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
